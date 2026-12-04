@@ -8,6 +8,7 @@ import { api } from '../../services/api.js';
 import { PrintExportToolbar, FilterPopover } from '../../utils/exportPrint.js';
 import { readFileCompressed } from '../../utils/fileCompressor.js';
 import { getRateForFuelType, inferFuelTypeFromText } from '../../utils/logBookReconciliation.js';
+import { sanitizeBillExtractedSummary } from '../../utils/billOcrUtils.js';
 import {
   normalizeCampus,
   formatCampusLabel,
@@ -238,10 +239,9 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
     setBillNumber(exp.billNumber || '');
     setBillPhoto(exp.billPhoto || '');
     setBillFileName('');
+    const cleanExistingOcr = sanitizeBillExtractedSummary(exp.billExtractedSummary);
     setBillReadStatus(
-      exp.billExtractedSummary
-        ? { type: 'success', message: exp.billExtractedSummary }
-        : null
+      cleanExistingOcr ? { type: 'success', message: cleanExistingOcr } : null
     );
     setSaveExtractedRateToConfig(true);
     setNarration(exp.narration || '');
@@ -253,7 +253,10 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
   const selectedHeadObj = expenseHeads.find((h) => h.name === category);
   const categoryNeedsApproval = !!selectedHeadObj?.requiresApproval;
 
-  const runReadBillInModal = async (overrideDataUrl?: string) => {
+  const runReadBillInModal = async (
+    overrideDataUrl?: string,
+    options?: { isAutoOnUpload?: boolean }
+  ) => {
     const imgSrc = overrideDataUrl ?? billPhoto;
     if (!imgSrc) return;
     setIsReadingBillModal(true);
@@ -331,10 +334,25 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
         extraction,
       });
     } catch (err: any) {
-      setBillReadStatus({
-        type: 'error',
-        message: err?.message || 'Could not read bill automatically.',
-      });
+      const rawMsg = String(err?.message || '').trim();
+      if (options?.isAutoOnUpload) {
+        const isConfigOrServiceError =
+          /gemini|api key|secrets|environment variables|quota|rate limit|unavailable|503/i.test(
+            rawMsg
+          );
+        setBillReadStatus({
+          type: 'warning',
+          message: isConfigOrServiceError
+            ? 'Bill photo attached. Auto-reading fuel price from bill is unavailable right now — enter Rate / Litres manually and save.'
+            : rawMsg ||
+              'Bill photo attached, but automatic scan could not read it. Enter Rate / Litres manually and save.',
+        });
+      } else {
+        setBillReadStatus({
+          type: 'error',
+          message: rawMsg || 'Could not read bill automatically.',
+        });
+      }
     } finally {
       setIsReadingBillModal(false);
     }
@@ -342,18 +360,34 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
 
   const handleBillPhotoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
     setBillFileName(file.name);
     setRemoveExistingBill(false);
     setBillReadStatus(null);
     try {
       const compressed = await readFileCompressed(file, 900, 0.72);
+      if (compressed.startsWith('data:text/plain')) {
+        setBillPhoto('');
+        setBillFileName('');
+        setBillReadStatus({
+          type: 'error',
+          message:
+            'Attached PDF/file is too large (> 2.5 MB). Please upload a JPG/PNG bill photo or a smaller PDF.',
+        });
+        return;
+      }
       setBillPhoto(compressed);
       if (String(category || '').toLowerCase().includes('fuel')) {
-        void runReadBillInModal(compressed);
+        void runReadBillInModal(compressed, { isAutoOnUpload: true });
       }
     } catch {
-      // ignore
+      setBillPhoto('');
+      setBillFileName('');
+      setBillReadStatus({
+        type: 'error',
+        message: 'Could not read the selected file. Please attach a valid JPG, PNG, or PDF bill.',
+      });
     }
   };
 
@@ -478,7 +512,16 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
           ? Math.round((numericAmt / numericRate) * 100) / 100
           : undefined;
 
+      const hasFreshSuccessfulScan =
+        billReadStatus?.type === 'success' && Boolean(billReadStatus.extraction);
+      const freshScanSummary = hasFreshSuccessfulScan
+        ? sanitizeBillExtractedSummary(billReadStatus?.message)
+        : undefined;
+
       if (editingExpense && onUpdateExpense) {
+        const preservedExistingSummary = sanitizeBillExtractedSummary(
+          editingExpense.billExtractedSummary
+        );
         await onUpdateExpense(editingExpense.id, {
           date: expenseDate,
           campus: targetCamp,
@@ -506,12 +549,14 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
           billPhoto: removeExistingBill ? '' : billPhoto || undefined,
           billExtractedSummary: removeExistingBill
             ? undefined
-            : billReadStatus?.message || editingExpense.billExtractedSummary,
+            : freshScanSummary || preservedExistingSummary,
           billScannedAt: removeExistingBill
             ? undefined
-            : billReadStatus?.extraction
+            : freshScanSummary
             ? new Date().toISOString()
-            : editingExpense.billScannedAt,
+            : preservedExistingSummary
+            ? editingExpense.billScannedAt
+            : undefined,
           removeBillPhoto: removeExistingBill,
           narration: narration.trim() || `${category} expenditure (${targetCamp} Campus)`,
           approvalStatus: editApprovalStatus,
@@ -542,8 +587,8 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
           vendorName: vendorName.trim() || 'Direct Vendor',
           billNumber,
           billPhoto: billPhoto || undefined,
-          billExtractedSummary: billReadStatus?.message,
-          billScannedAt: billReadStatus?.extraction ? new Date().toISOString() : undefined,
+          billExtractedSummary: freshScanSummary,
+          billScannedAt: freshScanSummary ? new Date().toISOString() : undefined,
           narration: narration.trim() || `${category} expenditure (${targetCamp} Campus)`,
           recordedBy: `${currentRole} (${targetCamp} Campus)`,
           requiresApproval: categoryNeedsApproval,
@@ -1045,9 +1090,12 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
                                   : ''}
                               </div>
                             )}
-                            {exp.billExtractedSummary && (
-                              <div className="text-[10px] text-indigo-700 mt-0.5 truncate" title={exp.billExtractedSummary}>
-                                Bill OCR: {exp.billExtractedSummary}
+                            {sanitizeBillExtractedSummary(exp.billExtractedSummary) && (
+                              <div
+                                className="text-[10px] text-indigo-700 mt-0.5 truncate"
+                                title={sanitizeBillExtractedSummary(exp.billExtractedSummary)}
+                              >
+                                Bill OCR: {sanitizeBillExtractedSummary(exp.billExtractedSummary)}
                               </div>
                             )}
                             <div className="text-[10px] text-slate-400 mt-0.5">
@@ -1927,11 +1975,19 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
               </button>
             </div>
             <div className="bg-slate-100 rounded-2xl p-4 flex items-center justify-center max-h-[65vh] overflow-auto">
-              <img
-                src={previewBill.url}
-                alt={previewBill.title}
-                className="max-w-full max-h-[55vh] object-contain rounded-lg shadow-sm"
-              />
+              {previewBill.url.startsWith('data:application/pdf') || /\.pdf(\?|$)/i.test(previewBill.url) ? (
+                <iframe
+                  src={previewBill.url}
+                  title={previewBill.title}
+                  className="w-full h-[55vh] rounded-lg bg-white border border-slate-200"
+                />
+              ) : (
+                <img
+                  src={previewBill.url}
+                  alt={previewBill.title}
+                  className="max-w-full max-h-[55vh] object-contain rounded-lg shadow-sm"
+                />
+              )}
             </div>
           </div>
         </div>

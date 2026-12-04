@@ -163,7 +163,10 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
   const [demandSectionFilter, setDemandSectionFilter] = useState<string>('all');
   const [demandRouteFilter, setDemandRouteFilter] = useState<string>('all');
   const [demandVehicleFilter, setDemandVehicleFilter] = useState<string>('all');
-  const [demandDuesMode, setDemandDuesMode] = useState<'overdue_only' | 'all'>('overdue_only');
+  const [demandDuesCompareOp, setDemandDuesCompareOp] = useState<
+    'gt' | 'gte' | 'lt' | 'lte' | 'eq'
+  >('gt');
+  const [demandDuesAmountInput, setDemandDuesAmountInput] = useState<string>('');
   const [demandSearch, setDemandSearch] = useState<string>('');
   const [demandDueDate, setDemandDueDate] = useState<string>(() => {
     const d = new Date();
@@ -1594,7 +1597,26 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
         stats: getStudentFeeStats(s),
       };
     })
-    .filter((row) => (demandDuesMode === 'overdue_only' ? row.stats.totalOutstanding > 0 : true))
+    .filter((row) => {
+      if (
+        demandDuesAmountInput.trim() === '' ||
+        isNaN(Number(demandDuesAmountInput))
+      ) {
+        return row.stats.totalOutstanding > 0;
+      }
+      const threshold = Math.max(0, Number(demandDuesAmountInput));
+      if (demandDuesCompareOp === 'gt') return row.stats.totalOutstanding > threshold;
+      if (demandDuesCompareOp === 'gte') return row.stats.totalOutstanding >= threshold;
+      if (demandDuesCompareOp === 'lt') {
+        return threshold > 0 ? row.stats.totalOutstanding > 0 && row.stats.totalOutstanding < threshold : false;
+      }
+      if (demandDuesCompareOp === 'lte') {
+        return threshold > 0
+          ? row.stats.totalOutstanding > 0 && row.stats.totalOutstanding <= threshold
+          : row.stats.totalOutstanding <= 0;
+      }
+      return row.stats.totalOutstanding === threshold;
+    })
     .sort((a, b) => b.stats.totalOutstanding - a.stats.totalOutstanding);
 
   const printRouteReminderListPdf = (routeSummary: RouteOutstandingSummary, overdueOnly = true) => {
@@ -4437,18 +4459,37 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
               </div>
 
               <div>
-                <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Dues Filter</label>
-                <select
-                  value={demandDuesMode}
-                  onChange={(e) => setDemandDuesMode(e.target.value as any)}
-                  className="w-full p-2 rounded-xl border border-slate-200 text-xs font-bold bg-slate-50"
-                >
-                  <option value="overdue_only">With Pending Dues (&gt; ₹0)</option>
-                  <option value="all">All Members</option>
-                </select>
+                <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Dues Filter (₹)</label>
+                <div className="flex items-center gap-1">
+                  <select
+                    value={demandDuesCompareOp}
+                    onChange={(e) =>
+                      setDemandDuesCompareOp(
+                        e.target.value as 'gt' | 'gte' | 'lt' | 'lte' | 'eq'
+                      )
+                    }
+                    className="p-2 rounded-xl border border-slate-200 text-xs font-bold bg-slate-50 shrink-0"
+                    title="Above (>), Equal or More (≥), Below (<), Equal or Less (≤), Equal to (=)"
+                  >
+                    <option value="gt">&gt;</option>
+                    <option value="gte">&ge;</option>
+                    <option value="lt">&lt;</option>
+                    <option value="lte">&le;</option>
+                    <option value="eq">=</option>
+                  </select>
+                  <input
+                    type="number"
+                    min="0"
+                    step="50"
+                    value={demandDuesAmountInput}
+                    onChange={(e) => setDemandDuesAmountInput(e.target.value)}
+                    placeholder="0 (Overdue)"
+                    className="w-full min-w-0 p-2 rounded-xl border border-slate-200 text-xs font-mono font-bold bg-slate-50"
+                  />
+                </div>
               </div>
 
-              <div>
+              <div className="col-span-2 sm:col-span-2 lg:col-span-1">
                 <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Search</label>
                 <input
                   type="text"

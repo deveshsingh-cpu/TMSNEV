@@ -37,6 +37,7 @@ import {
   getLogComparableTimestampMs,
   formatTimeDifferenceLabel,
 } from '../../utils/logBookReconciliation.js';
+import { sanitizeBillExtractedSummary } from '../../utils/billOcrUtils.js';
 
 export const ALL_ERP_SHEET_TABS = [
   'School_Masters',
@@ -1016,8 +1017,15 @@ export class SheetsDatabaseManager {
         }
       }
 
+      const cleanBillSummary = sanitizeBillExtractedSummary(parsedObj?.billExtractedSummary);
+
       results.push({
         ...(parsedObj as any),
+        billExtractedSummary: cleanBillSummary,
+        billScannedAt:
+          parsedObj?.billExtractedSummary && !cleanBillSummary
+            ? undefined
+            : parsedObj?.billScannedAt,
         id,
         expenseNo,
         date: String(parsedObj?.date || row[2] || '2026-11-01').trim(),
@@ -11615,8 +11623,12 @@ export class SheetsDatabaseManager {
             )
           : undefined;
 
+      const cleanSummary = sanitizeBillExtractedSummary(data.billExtractedSummary);
       const record: ExpenseRecord = {
         ...data,
+        billExtractedSummary: cleanSummary,
+        billScannedAt:
+          data.billExtractedSummary && !cleanSummary ? undefined : data.billScannedAt,
         id: `exp-${Date.now()}`,
         expenseNo: expNo,
         vehicleId: veh?.id || data.vehicleId,
@@ -11752,18 +11764,21 @@ export class SheetsDatabaseManager {
         vendorName: nextVendor,
         billNumber: data.billNumber !== undefined ? data.billNumber : existing.billNumber,
         billPhoto: resolvedBillPhoto,
-        billExtractedSummary:
-          data.billExtractedSummary !== undefined
-            ? data.billExtractedSummary
-            : data.removeBillPhoto
-            ? undefined
-            : existing.billExtractedSummary,
-        billScannedAt:
-          data.billScannedAt !== undefined
-            ? data.billScannedAt
-            : data.removeBillPhoto
-            ? undefined
-            : existing.billScannedAt,
+        billExtractedSummary: data.removeBillPhoto
+          ? undefined
+          : sanitizeBillExtractedSummary(
+              data.billExtractedSummary !== undefined
+                ? data.billExtractedSummary
+                : existing.billExtractedSummary
+            ),
+        billScannedAt: data.removeBillPhoto
+          ? undefined
+          : data.billExtractedSummary !== undefined &&
+            !sanitizeBillExtractedSummary(data.billExtractedSummary)
+          ? undefined
+          : data.billScannedAt !== undefined
+          ? data.billScannedAt
+          : existing.billScannedAt,
         narration:
           data.narration !== undefined && data.narration.trim()
             ? data.narration.trim()
@@ -11860,7 +11875,7 @@ export class SheetsDatabaseManager {
       fuelRate: extractedRate || existing.fuelRate,
       fuelLitres: extractedQty || existing.fuelLitres,
       billNumber: nextBillNumber,
-      billExtractedSummary: extraction.summary,
+      billExtractedSummary: sanitizeBillExtractedSummary(extraction.summary) || 'Bill read successfully.',
       billScannedAt: scannedAt,
     };
 

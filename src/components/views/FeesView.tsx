@@ -153,7 +153,10 @@ export const FeesView: React.FC<FeesViewProps> = ({
   const [demandSectionFilter, setDemandSectionFilter] = useState<string>('all');
   const [demandRouteFilter, setDemandRouteFilter] = useState<string>('all');
   const [demandVehicleFilter, setDemandVehicleFilter] = useState<string>('all');
-  const [demandDuesMode, setDemandDuesMode] = useState<'overdue_only' | 'all'>('overdue_only');
+  const [demandDuesCompareOp, setDemandDuesCompareOp] = useState<
+    'gt' | 'gte' | 'lt' | 'lte' | 'eq'
+  >('gt');
+  const [demandDuesAmountInput, setDemandDuesAmountInput] = useState<string>('');
   const [demandSearch, setDemandSearch] = useState<string>('');
   const [demandDueDate, setDemandDueDate] = useState<string>(() => {
     const d = new Date();
@@ -2943,8 +2946,40 @@ export const FeesView: React.FC<FeesViewProps> = ({
               latestFollowUp: stuFollowUps[0] || null,
             };
           })
-          .filter((r) => (demandDuesMode === 'overdue_only' ? r.totalOutstanding > 0 : true))
+          .filter((r) => {
+            if (
+              demandDuesAmountInput.trim() === '' ||
+              isNaN(Number(demandDuesAmountInput))
+            ) {
+              return r.totalOutstanding > 0;
+            }
+            const threshold = Math.max(0, Number(demandDuesAmountInput));
+            if (demandDuesCompareOp === 'gt') return r.totalOutstanding > threshold;
+            if (demandDuesCompareOp === 'gte') return r.totalOutstanding >= threshold;
+            if (demandDuesCompareOp === 'lt') {
+              return threshold > 0 ? r.totalOutstanding > 0 && r.totalOutstanding < threshold : false;
+            }
+            if (demandDuesCompareOp === 'lte') {
+              return threshold > 0
+                ? r.totalOutstanding > 0 && r.totalOutstanding <= threshold
+                : r.totalOutstanding <= 0;
+            }
+            return r.totalOutstanding === threshold;
+          })
           .sort((a, b) => b.totalOutstanding - a.totalOutstanding);
+
+        const parsedDemandDuesThreshold =
+          demandDuesAmountInput.trim() !== '' && !isNaN(Number(demandDuesAmountInput))
+            ? Math.max(0, Number(demandDuesAmountInput))
+            : null;
+
+        const demandCompareLabelMap: Record<'gt' | 'gte' | 'lt' | 'lte' | 'eq', string> = {
+          gt: 'Above (>)',
+          gte: 'Equal or More (≥)',
+          lt: 'Below (<)',
+          lte: 'Equal or Less (≤)',
+          eq: 'Equal to (=)',
+        };
 
         const printSlipsPdf = (rowsToPrint: typeof filteredDemandStudents, title: string) => {
           if (rowsToPrint.length === 0) return;
@@ -3037,7 +3072,11 @@ export const FeesView: React.FC<FeesViewProps> = ({
                 <p style="margin: 4px 0 0; font-size: 11px; color: #475569;">
                   Route: <strong>${demandRouteFilter === 'all' ? 'All Routes' : demandRouteFilter}</strong> &nbsp;|&nbsp;
                   Vehicle: <strong>${demandVehicleFilter === 'all' ? 'All Vehicles' : demandVehicleFilter}</strong> &nbsp;|&nbsp;
-                  Date: <strong>${todayStr}</strong>
+                  ${
+                    parsedDemandDuesThreshold !== null
+                      ? `Dues Filter: <strong>${demandCompareLabelMap[demandDuesCompareOp]} ₹${parsedDemandDuesThreshold.toLocaleString('en-IN')}</strong> &nbsp;|&nbsp; `
+                      : ''
+                  }Date: <strong>${todayStr}</strong>
                 </p>
               </div>
               <table style="width: 100%; border-collapse: collapse; font-size: 11px; background: #ffffff; color: #0f172a;">
@@ -3096,21 +3135,23 @@ export const FeesView: React.FC<FeesViewProps> = ({
                   </div>
                   <button
                     type="button"
+                    disabled={filteredDemandStudents.length === 0}
                     onClick={printFilteredListPdf}
-                    className="px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-amber-400 font-bold text-xs inline-flex items-center gap-1.5 cursor-pointer"
+                    className="px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-amber-400 font-bold text-xs inline-flex items-center gap-1.5 cursor-pointer"
                   >
                     <FileText className="w-4 h-4" />
                     <span>Print Filtered List PDF ({filteredDemandStudents.length})</span>
                   </button>
                   <button
                     type="button"
+                    disabled={filteredDemandStudents.length === 0}
                     onClick={() =>
                       printSlipsPdf(
                         filteredDemandStudents,
                         `Demand Slips (${filteredDemandStudents.length} Members)`
                       )
                     }
-                    className="px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs inline-flex items-center gap-1.5 cursor-pointer"
+                    className="px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white font-bold text-xs inline-flex items-center gap-1.5 cursor-pointer"
                   >
                     <Printer className="w-4 h-4" />
                     <span>Print All Filtered Slips ({filteredDemandStudents.length})</span>
@@ -3209,18 +3250,42 @@ export const FeesView: React.FC<FeesViewProps> = ({
                 </div>
 
                 <div>
-                  <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Dues Filter</label>
-                  <select
-                    value={demandDuesMode}
-                    onChange={(e) => setDemandDuesMode(e.target.value as any)}
-                    className="w-full p-2 rounded-xl border border-slate-200 text-xs font-bold bg-slate-50"
+                  <label
+                    className="block text-[10px] font-bold text-slate-500 uppercase mb-1 truncate"
+                    title={`Dues Filter (₹) · ${demandCompareLabelMap[demandDuesCompareOp]}`}
                   >
-                    <option value="overdue_only">Overdue Only (&gt; ₹0)</option>
-                    <option value="all">All Members</option>
-                  </select>
+                    Dues Filter (₹)
+                  </label>
+                  <div className="flex items-center gap-1">
+                    <select
+                      value={demandDuesCompareOp}
+                      onChange={(e) =>
+                        setDemandDuesCompareOp(
+                          e.target.value as 'gt' | 'gte' | 'lt' | 'lte' | 'eq'
+                        )
+                      }
+                      className="p-2 rounded-xl border border-slate-200 text-xs font-bold bg-slate-50 shrink-0"
+                      title="Above (>), Equal or More (≥), Below (<), Equal or Less (≤), Equal to (=)"
+                    >
+                      <option value="gt">&gt;</option>
+                      <option value="gte">&ge;</option>
+                      <option value="lt">&lt;</option>
+                      <option value="lte">&le;</option>
+                      <option value="eq">=</option>
+                    </select>
+                    <input
+                      type="number"
+                      min="0"
+                      step="50"
+                      value={demandDuesAmountInput}
+                      onChange={(e) => setDemandDuesAmountInput(e.target.value)}
+                      placeholder="0 (Overdue)"
+                      className="w-full min-w-0 p-2 rounded-xl border border-slate-200 text-xs font-mono font-bold bg-slate-50"
+                    />
+                  </div>
                 </div>
 
-                <div>
+                <div className="col-span-2 sm:col-span-2 lg:col-span-1">
                   <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Search</label>
                   <input
                     type="text"
@@ -3250,7 +3315,16 @@ export const FeesView: React.FC<FeesViewProps> = ({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {filteredDemandStudents.map((r) => (
+                    {filteredDemandStudents.length === 0 ? (
+                      <tr>
+                        <td colSpan={9} className="py-10 text-center text-slate-400 font-medium">
+                          {parsedDemandDuesThreshold !== null
+                            ? `No members found with net outstanding ${demandCompareLabelMap[demandDuesCompareOp]} ₹${parsedDemandDuesThreshold.toLocaleString('en-IN')}.`
+                            : 'No overdue members match the selected demand slip filters.'}
+                        </td>
+                      </tr>
+                    ) : (
+                      filteredDemandStudents.map((r) => (
                       <tr key={r.student.id} className="hover:bg-slate-50/80">
                         <td className="py-3 px-4">
                           <div className="font-bold text-slate-900">{r.student.name}</div>
@@ -3341,7 +3415,8 @@ export const FeesView: React.FC<FeesViewProps> = ({
                           </div>
                         </td>
                       </tr>
-                    ))}
+                      ))
+                    )}
                   </tbody>
                 </table>
               </div>

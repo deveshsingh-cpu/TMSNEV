@@ -21,10 +21,15 @@ export class BillReaderError extends Error {
 }
 
 function getGeminiClient(): GoogleGenAI {
-  const apiKey = String(process.env.GEMINI_API_KEY || '').trim();
+  const apiKey = String(
+    process.env.GEMINI_API_KEY ||
+      process.env.GOOGLE_GEMINI_API_KEY ||
+      process.env.GOOGLE_API_KEY ||
+      ''
+  ).trim();
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
     throw new BillReaderError(
-      'Bill reader requires a configured Gemini API key. Open Settings > Secrets to set or verify GEMINI_API_KEY.',
+      'Bill reader requires a configured GEMINI_API_KEY environment variable (set in AI Studio Settings > Secrets, or in Vercel Project Settings > Environment Variables if deployed on Vercel).',
       503
     );
   }

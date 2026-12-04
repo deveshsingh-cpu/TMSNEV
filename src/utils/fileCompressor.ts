@@ -8,7 +8,19 @@ export async function readFileCompressed(
   maxDimension = 820,
   quality = 0.68
 ): Promise<string> {
-  if (!file.type.startsWith('image/')) {
+  const isPdfOrText =
+    file.type === 'application/pdf' ||
+    file.type.startsWith('text/') ||
+    /\.pdf$/i.test(file.name);
+
+  const isLikelyImage =
+    !isPdfOrText &&
+    (file.type.startsWith('image/') ||
+      /\.(jpe?g|png|webp|gif|bmp|avif|jfif)$/i.test(file.name) ||
+      !file.type ||
+      file.type === 'application/octet-stream');
+
+  if (!isLikelyImage) {
     return new Promise((resolve, reject) => {
       const reader = new FileReader();
       reader.onload = () => {
@@ -70,7 +82,13 @@ export async function readFileCompressed(
           resolve(dataUrl);
         }
       };
-      img.onerror = () => resolve(dataUrl);
+      img.onerror = () => {
+        if (dataUrl.length > 2_500_000) {
+          resolve(`data:text/plain;base64,${btoa(`Uploaded File: ${file.name} (${Math.round(file.size / 1024)} KB)`)}`);
+        } else {
+          resolve(dataUrl);
+        }
+      };
       img.src = dataUrl;
     };
     reader.onerror = () => reject(new Error('Failed to read image file'));
