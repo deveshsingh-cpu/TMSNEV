@@ -26,6 +26,7 @@ import {
   Wallet,
   CreditCard,
   Building2,
+  Loader2,
 } from 'lucide-react';
 import {
   DashboardSummary,
@@ -715,7 +716,22 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     );
 
     return (
-      <div className="bg-white rounded-2xl border-2 border-indigo-200/90 shadow-sm overflow-hidden">
+      <div className="bg-white rounded-2xl border-2 border-indigo-200/90 shadow-sm overflow-hidden relative">
+        {isDashBatchMarking && (
+          <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
+            <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl px-7 py-6 flex flex-col items-center gap-3.5 text-center max-w-xs w-full">
+              <div className="w-14 h-14 rounded-full bg-indigo-50 border border-indigo-200 flex items-center justify-center">
+                <Loader2 className="w-8 h-8 text-indigo-600 animate-spin" />
+              </div>
+              <div className="text-sm font-bold text-slate-900">
+                Please wait, record is getting saved...
+              </div>
+              <p className="text-xs text-slate-500">
+                Saving attendance updates securely.
+              </p>
+            </div>
+          </div>
+        )}
         <div className="bg-slate-900 text-white px-5 py-4 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
           <div className="space-y-1">
             <div className="flex flex-wrap items-center gap-2">
@@ -1101,10 +1117,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                             </div>
                           )}
 
-                        {/* For already-marked mismatch: non-Admin cannot alter directly, must request change to Admin */}
-                        {!isPrincipal && item.category === 'status_mismatch' && !isAdmin && (
+                        {/* Edit saved attendance directly with mandatory reason for operational roles */}
+                        {!isPrincipal && item.category === 'status_mismatch' && onBatchSaveAttendance && (
                           <button
                             type="button"
+                            disabled={isDashBatchMarking}
                             onClick={() =>
                               setDashChangeReqModalItem({
                                 item,
@@ -1114,9 +1131,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                                 reason: '',
                               })
                             }
-                            className="px-2.5 py-1 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-[11px] cursor-pointer"
+                            className="px-2.5 py-1 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-[11px] cursor-pointer disabled:opacity-60"
                           >
-                            Request Change to Admin
+                            Edit Attendance (Reason Req.)
                           </button>
                         )}
 
@@ -1146,17 +1163,17 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           )}
         </div>
 
-        {/* Modal for sending Attendance Change Request to Admin from Dashboard */}
+        {/* Modal for changing saved attendance with mandatory reason from Dashboard */}
         {dashChangeReqModalItem && (
           <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
             <div className="bg-white rounded-2xl max-w-md w-full p-5 shadow-2xl border border-slate-200 space-y-4">
               <div className="flex items-center justify-between border-b border-slate-100 pb-3">
                 <div>
                   <h4 className="text-sm font-bold text-slate-900">
-                    Send Request for Change in Attendance to Admin
+                    Edit Saved Attendance (Mandatory Reason)
                   </h4>
                   <p className="text-[11px] text-slate-500">
-                    Already-marked attendance cannot be altered directly. Submit a request to Admin.
+                    Enter the reason for change — it will be saved and shown in Remarks.
                   </p>
                 </div>
                 <button
@@ -1200,7 +1217,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   </select>
                 </div>
                 <div>
-                  <label className="block font-bold text-slate-700 mb-1">Requested Status</label>
+                  <label className="block font-bold text-slate-700 mb-1">New Status</label>
                   <select
                     value={dashChangeReqModalItem.requestedStatus}
                     onChange={(e) =>
@@ -1224,17 +1241,18 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
               <div className="text-xs">
                 <label className="block font-bold text-slate-700 mb-1">
-                  Reason for Attendance Change Request *
+                  Mandatory Reason for Change (Shown in Remarks) *
                 </label>
                 <textarea
                   rows={2}
+                  required
                   value={dashChangeReqModalItem.reason}
                   onChange={(e) =>
                     setDashChangeReqModalItem((prev) =>
                       prev ? { ...prev, reason: e.target.value } : null
                     )
                   }
-                  placeholder="Explain why the marked status needs correction by Admin..."
+                  placeholder="Enter reason why this saved attendance is being changed..."
                   className="w-full px-3 py-2 rounded-xl border border-slate-300"
                 />
               </div>
@@ -1249,42 +1267,34 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={() => {
-                    if (!onSubmitAttendanceChangeRequest) return;
+                  disabled={isDashBatchMarking || dashChangeReqModalItem.reason.trim().length < 2}
+                  onClick={async () => {
+                    if (!onBatchSaveAttendance) return;
                     const { item, shift, requestedStatus, reason } = dashChangeReqModalItem;
-                    onSubmitAttendanceChangeRequest({
-                      recordId: item.recordId,
-                      tripId: item.tripId,
-                      date: item.date,
-                      routeId: item.routeId,
-                      routeCode: item.routeCode,
-                      routeName: item.routeName,
-                      campus: item.campus,
-                      studentId: item.student.id,
-                      admissionNo: item.student.admissionNo,
-                      studentName: item.student.name,
-                      className: `${item.student.class} ${item.student.section}`.trim(),
-                      shift,
-                      currentStatus:
-                        shift === 'arrival'
-                          ? (item.arrivalStatus as any)
-                          : (item.departureStatus as any),
-                      requestedStatus,
-                      reason:
-                        reason.trim() ||
-                        `Mismatch resolution requested by ${currentRoleName}`,
-                      requestedBy: currentRoleName,
-                      requestedByRole: currentRoleName,
-                    });
-                    setDashChangeReqModalItem(null);
-                    setDashAttToast(
-                      `Attendance change request sent to Admin for ${item.student.name}.`
-                    );
-                    setTimeout(() => setDashAttToast(null), 4000);
+                    const cleanReason = reason.trim();
+                    if (cleanReason.length < 2) return;
+                    setIsDashBatchMarking(true);
+                    try {
+                      await onBatchSaveAttendance([
+                        {
+                          recordId: item.recordId,
+                          source: shift === 'arrival' ? 'driver' : 'assistant',
+                          value: requestedStatus,
+                          reason: cleanReason,
+                        },
+                      ]);
+                      setDashChangeReqModalItem(null);
+                      setDashAttToast(
+                        `Updated ${shift} attendance for ${item.student.name} to ${requestedStatus} (Remark saved).`
+                      );
+                      setTimeout(() => setDashAttToast(null), 4000);
+                    } finally {
+                      setIsDashBatchMarking(false);
+                    }
                   }}
-                  className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-amber-400 text-xs font-bold cursor-pointer"
+                  className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-amber-400 text-xs font-bold cursor-pointer"
                 >
-                  Send Request to Admin
+                  Save Change &amp; Update Remark
                 </button>
               </div>
             </div>

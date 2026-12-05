@@ -22,6 +22,7 @@ import {
   subscribeToBootstrapUpdates,
   getLastMutationBootstrapAt,
   getCachedBootstrap,
+  patchCachedBootstrap,
 } from './services/api.js';
 import {
   SchoolConfig,
@@ -86,6 +87,7 @@ import {
   AlertTriangle,
   BellRing,
   ArrowRight,
+  Loader2,
 } from 'lucide-react';
 import {
   AttendanceChangeRequest,
@@ -508,15 +510,36 @@ export function App() {
       return;
     }
     const res = await api.getOrCreateTripForRoute(date, routeId);
-    setSelectedTripId(res.trip.id);
-    if (Array.isArray(res.attendance) && res.attendance.length > 0) {
+    if (res?.trip?.id) {
+      setSelectedTripId(res.trip.id);
+      setDailyTrips((prev) => {
+        const idx = prev.findIndex((t) => t.id === res.trip.id);
+        if (idx >= 0) {
+          const copy = [...prev];
+          copy[idx] = res.trip;
+          return copy;
+        }
+        return [...prev, res.trip];
+      });
+    }
+    if (Array.isArray(res?.attendance) && res.attendance.length > 0) {
       setAttendanceRecords((prev) => {
         const byId = new Map(prev.map((r) => [r.id, r]));
         res.attendance.forEach((r: TripAttendanceRecord) => byId.set(r.id, r));
-        return Array.from(byId.values());
+        const merged = Array.from(byId.values());
+        patchCachedBootstrap((boot) => {
+          boot.attendance = merged;
+          if (res?.trip?.id) {
+            const tripsList = Array.isArray(boot.trips) ? [...boot.trips] : [];
+            const tIdx = tripsList.findIndex((t: DailyTrip) => t.id === res.trip.id);
+            if (tIdx >= 0) tripsList[tIdx] = res.trip;
+            else tripsList.push(res.trip);
+            boot.trips = tripsList;
+          }
+        });
+        return merged;
       });
     }
-    await loadAllData();
   };
 
   // --- Authentication Handlers ---
@@ -965,9 +988,35 @@ export function App() {
             : s
         )
       );
+      patchCachedBootstrap((boot) => {
+        const prevCalls = Array.isArray(boot.absenteeCalls) ? [...boot.absenteeCalls] : [];
+        const cIdx = prevCalls.findIndex(
+          (c: AbsenteeCallRecord) => c.id === res.id || (c.studentId === res.studentId && c.date === res.date)
+        );
+        if (cIdx >= 0) prevCalls[cIdx] = res;
+        else prevCalls.unshift(res);
+        boot.absenteeCalls = prevCalls;
+
+        if (Array.isArray(boot.students)) {
+          boot.students = boot.students.map((s: StudentMember) =>
+            s.id === res.studentId
+              ? {
+                  ...s,
+                  expectedReturnDate: payload.clearExpectedReturn
+                    ? undefined
+                    : res.expectedReturnDate ?? s.expectedReturnDate,
+                  expectedReturnReason: payload.clearExpectedReturn
+                    ? undefined
+                    : res.expectedReturnReason ?? s.expectedReturnReason,
+                  lastAbsentAssistantRemark: res.assistantRemarks || s.lastAbsentAssistantRemark,
+                  lastAbsentCoordinatorRemark: res.coordinatorRemarks || s.lastAbsentCoordinatorRemark,
+                }
+              : s
+          );
+        }
+      });
     }
 
-    await loadAllData();
     return res;
   };
 
@@ -981,7 +1030,32 @@ export function App() {
       ...payload,
       confirmedBy: payload.confirmedBy || currentUser?.fullName || activeRole,
     });
-    await loadAllData();
+    if (res?.student) {
+      setStudents((prev) => prev.map((s) => (s.id === res.student.id ? res.student : s)));
+    }
+    if (res?.callRecord) {
+      setAbsenteeCalls((prev) => {
+        const idx = prev.findIndex((c) => c.id === res.callRecord!.id);
+        if (idx >= 0) {
+          const copy = [...prev];
+          copy[idx] = res.callRecord!;
+          return copy;
+        }
+        return [res.callRecord!, ...prev];
+      });
+    }
+    patchCachedBootstrap((boot) => {
+      if (res?.student && Array.isArray(boot.students)) {
+        boot.students = boot.students.map((s: StudentMember) =>
+          s.id === res.student.id ? res.student : s
+        );
+      }
+      if (res?.callRecord && Array.isArray(boot.absenteeCalls)) {
+        const cIdx = boot.absenteeCalls.findIndex((c: AbsenteeCallRecord) => c.id === res.callRecord!.id);
+        if (cIdx >= 0) boot.absenteeCalls[cIdx] = res.callRecord!;
+        else boot.absenteeCalls.unshift(res.callRecord!);
+      }
+    });
     return res;
   };
 
@@ -1164,8 +1238,18 @@ export function App() {
     value: string,
     reason?: string
   ) => {
-    await api.markAttendance(recordId, source, value, reason, activeRole);
-    await loadAllData();
+    const updated = await api.markAttendance(recordId, source, value, reason, activeRole);
+    if (updated && updated.id) {
+      setAttendanceRecords((prev) => {
+        const idx = prev.findIndex((r) => r.id === updated.id);
+        const next = idx >= 0 ? prev.map((r) => (r.id === updated.id ? updated : r)) : [...prev, updated];
+        patchCachedBootstrap((boot) => {
+          boot.attendance = next;
+        });
+        return next;
+      });
+    }
+    return updated;
   };
 
   const handleBatchSaveAttendance = async (
@@ -1174,10 +1258,20 @@ export function App() {
       source: 'driver' | 'assistant';
       value: string;
       reason?: string;
-    }>
+    }>,
+    tripTiming?: {
+      tripId: string;
+      notes?: string;
+      statusOverride?: 'Arrived' | 'Departed' | 'Completed';
+      inTime?: string;
+      outTime?: string;
+    }
   ) => {
-    const updated = await api.batchSaveAttendance(entries, activeRole);
+    const result = await api.batchSaveAttendance(entries, activeRole, tripTiming);
+    const updatedRecords = Array.isArray(result) ? result : result?.records || [];
+    const updatedTrips = Array.isArray(result) ? [] : result?.trips || [];
 
+    let nextAttendanceSnapshot: TripAttendanceRecord[] = [];
     setAttendanceRecords((prev) => {
       const sortedStudents = [...students].sort((a, b) => b.id.length - a.id.length);
       const list = prev.map((r) => ({ ...r }));
@@ -1243,20 +1337,49 @@ export function App() {
         }
       }
 
-      if (Array.isArray(updated) && updated.length > 0) {
+      if (updatedRecords.length > 0) {
         const byId = new Map(list.map((r) => [r.id, r]));
-        updated.forEach((r) => byId.set(r.id, r));
-        return Array.from(byId.values());
+        updatedRecords.forEach((r) => byId.set(r.id, r));
+        nextAttendanceSnapshot = Array.from(byId.values());
+        return nextAttendanceSnapshot;
       }
+      nextAttendanceSnapshot = list;
       return list;
     });
 
-    await loadAllData();
+    let nextTripsSnapshot: DailyTrip[] | null = null;
+    if (updatedTrips.length > 0) {
+      setDailyTrips((prev) => {
+        const byId = new Map(prev.map((t) => [t.id, t]));
+        updatedTrips.forEach((t) => byId.set(t.id, t));
+        nextTripsSnapshot = Array.from(byId.values());
+        return nextTripsSnapshot;
+      });
+    }
+
+    patchCachedBootstrap((boot) => {
+      if (nextAttendanceSnapshot.length > 0) {
+        boot.attendance = nextAttendanceSnapshot;
+      }
+      if (nextTripsSnapshot) {
+        boot.trips = nextTripsSnapshot;
+      }
+    });
   };
 
   const handleResolveMismatch = async (recordId: string, value: string, reason: string) => {
-    await api.resolveAttendanceMismatch(recordId, value, activeRole, reason);
-    await loadAllData();
+    const updated = await api.resolveAttendanceMismatch(recordId, value, activeRole, reason);
+    if (updated && updated.id) {
+      setAttendanceRecords((prev) => {
+        const idx = prev.findIndex((r) => r.id === updated.id);
+        const next = idx >= 0 ? prev.map((r) => (r.id === updated.id ? updated : r)) : [...prev, updated];
+        patchCachedBootstrap((boot) => {
+          boot.attendance = next;
+        });
+        return next;
+      });
+    }
+    return updated;
   };
 
   // --- Attendance Change Requests, Acknowledgements & Direct Route Jump Handlers ---
@@ -1480,20 +1603,29 @@ export function App() {
     if (verified && verified.id) {
       setDailyTrips((prev) => {
         const idx = prev.findIndex((t) => t.id === verified.id);
-        if (idx >= 0) {
-          const copy = [...prev];
-          copy[idx] = verified;
-          return copy;
-        }
-        return [...prev, verified];
+        const next =
+          idx >= 0 ? prev.map((t) => (t.id === verified.id ? verified : t)) : [...prev, verified];
+        patchCachedBootstrap((boot) => {
+          boot.trips = next;
+        });
+        return next;
       });
     }
-    await loadAllData();
   };
 
   const handleCancelTrip = async (tripId: string, reason: string) => {
-    await api.cancelTrip(tripId, reason, activeRole);
-    await loadAllData();
+    const cancelled = await api.cancelTrip(tripId, reason, activeRole);
+    if (cancelled && cancelled.id) {
+      setDailyTrips((prev) => {
+        const idx = prev.findIndex((t) => t.id === cancelled.id);
+        const next =
+          idx >= 0 ? prev.map((t) => (t.id === cancelled.id ? cancelled : t)) : [...prev, cancelled];
+        patchCachedBootstrap((boot) => {
+          boot.trips = next;
+        });
+        return next;
+      });
+    }
   };
 
   const handleOpenPrintPack = async (
@@ -2568,7 +2700,20 @@ export function App() {
 
           return (
             <div className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-xs flex items-center justify-center p-4">
-              <div className="bg-white rounded-2xl max-w-3xl w-full shadow-2xl border-2 border-amber-400 overflow-hidden flex flex-col max-h-[88vh]">
+              <div className="relative bg-white rounded-2xl max-w-3xl w-full shadow-2xl border-2 border-amber-400 overflow-hidden flex flex-col max-h-[88vh]">
+                {isStartupBatchSaving && (
+                  <div className="absolute inset-0 z-30 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
+                    <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl px-6 py-5 flex flex-col items-center gap-3 text-center max-w-xs">
+                      <Loader2 className="w-10 h-10 text-indigo-600 animate-spin" />
+                      <div className="text-sm font-bold text-slate-900">
+                        Please wait, record is getting saved...
+                      </div>
+                      <p className="text-[11px] text-slate-500">
+                        Updating attendance records in cloud sheet.
+                      </p>
+                    </div>
+                  </div>
+                )}
                 <div className="bg-slate-900 text-white px-6 py-4 flex items-center justify-between gap-4">
                   <div className="flex items-center gap-3">
                     <div className="w-10 h-10 rounded-xl bg-amber-500/20 border border-amber-400/40 flex items-center justify-center text-amber-400 shrink-0">
@@ -2586,7 +2731,7 @@ export function App() {
                         </span>
                       </div>
                       <p className="text-xs text-slate-300">
-                        Proceed directly to mark remaining unmarked members, acknowledge yesterday&apos;s unmarked records, or request an Admin change for mismatches.
+                        Proceed directly to mark remaining unmarked members, acknowledge yesterday&apos;s unmarked records, or edit saved mismatches with a mandatory reason.
                       </p>
                     </div>
                   </div>
@@ -2858,34 +3003,22 @@ export function App() {
                                 </div>
 
                                 <div className="flex items-center gap-2">
-                                  {!isAdmin ? (
-                                    <button
-                                      type="button"
-                                      onClick={() =>
-                                        setStartupChangeReqModal({
-                                          item: m,
-                                          shift: 'departure',
-                                          requestedStatus:
-                                            m.arrivalStatus === 'Present' ? 'Present' : 'Absent',
-                                          reason: '',
-                                        })
-                                      }
-                                      className="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-amber-400 font-bold text-xs cursor-pointer"
-                                    >
-                                      Send Request for Change to Admin
-                                    </button>
-                                  ) : (
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        setIsStartupAttendancePopupDismissed(true);
-                                        handleNavigate('operations', 'unmarked_mismatch');
-                                      }}
-                                      className="px-3 py-1.5 rounded-xl bg-violet-700 hover:bg-violet-800 text-white font-bold text-xs cursor-pointer"
-                                    >
-                                      Resolve as Admin
-                                    </button>
-                                  )}
+                                  <button
+                                    type="button"
+                                    disabled={isStartupBatchSaving}
+                                    onClick={() =>
+                                      setStartupChangeReqModal({
+                                        item: m,
+                                        shift: 'departure',
+                                        requestedStatus:
+                                          m.arrivalStatus === 'Present' ? 'Present' : 'Absent',
+                                        reason: '',
+                                      })
+                                    }
+                                    className="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-amber-400 font-bold text-xs cursor-pointer disabled:opacity-60"
+                                  >
+                                    Edit Attendance with Reason
+                                  </button>
                                 </div>
                               </div>
                             ))}
@@ -2896,12 +3029,12 @@ export function App() {
                   )}
                 </div>
 
-                {/* Inline Change Request Form inside Startup Popup */}
+                {/* Inline Direct Change Form with Mandatory Reason inside Startup Popup */}
                 {startupChangeReqModal && (
                   <div className="px-6 py-4 bg-amber-50 border-t border-amber-300 space-y-2.5 text-xs">
                     <div className="flex items-center justify-between">
                       <span className="font-bold text-slate-900">
-                        Request Change to Admin for {startupChangeReqModal.item.student.name} (
+                        Change Attendance (Mandatory Reason) for {startupChangeReqModal.item.student.name} (
                         {startupChangeReqModal.item.student.admissionNo})
                       </span>
                       <button
@@ -2945,50 +3078,42 @@ export function App() {
                       </select>
                       <input
                         type="text"
+                        required
                         value={startupChangeReqModal.reason}
                         onChange={(e) =>
                           setStartupChangeReqModal((prev) =>
                             prev ? { ...prev, reason: e.target.value } : null
                           )
                         }
-                        placeholder="Reason for Admin approval..."
+                        placeholder="Mandatory reason for change (shown in Remarks)..."
                         className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white"
                       />
                     </div>
                     <div className="flex justify-end">
                       <button
                         type="button"
-                        onClick={() => {
+                        disabled={isStartupBatchSaving || startupChangeReqModal.reason.trim().length < 2}
+                        onClick={async () => {
                           const { item, shift, requestedStatus, reason } = startupChangeReqModal;
-                          handleSubmitAttendanceChangeRequest({
-                            recordId: item.recordId,
-                            tripId: item.tripId,
-                            date: item.date,
-                            routeId: item.routeId,
-                            routeCode: item.routeCode,
-                            routeName: item.routeName,
-                            campus: item.campus,
-                            studentId: item.student.id,
-                            admissionNo: item.student.admissionNo,
-                            studentName: item.student.name,
-                            className: `${item.student.class} ${item.student.section}`.trim(),
-                            shift,
-                            currentStatus:
-                              shift === 'arrival'
-                                ? (item.arrivalStatus as any)
-                                : (item.departureStatus as any),
-                            requestedStatus,
-                            reason:
-                              reason.trim() ||
-                              `Mismatch change requested from startup popup by ${activeRole}`,
-                            requestedBy: currentUser?.fullName || activeRole,
-                            requestedByRole: activeRole,
-                          });
-                          setStartupChangeReqModal(null);
+                          if (reason.trim().length < 2) return;
+                          setIsStartupBatchSaving(true);
+                          try {
+                            await handleBatchSaveAttendance([
+                              {
+                                recordId: item.recordId,
+                                source: shift === 'arrival' ? 'driver' : 'assistant',
+                                value: requestedStatus,
+                                reason: reason.trim(),
+                              },
+                            ]);
+                            setStartupChangeReqModal(null);
+                          } finally {
+                            setIsStartupBatchSaving(false);
+                          }
                         }}
-                        className="px-4 py-1.5 rounded-xl bg-slate-900 text-amber-400 font-bold cursor-pointer"
+                        className="px-4 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-amber-400 font-bold cursor-pointer"
                       >
-                        Submit Change Request to Admin
+                        {isStartupBatchSaving ? 'Saving...' : 'Save Change & Update Remark'}
                       </button>
                     </div>
                   </div>

@@ -83,7 +83,13 @@ apiRouter.use(async (req: Request, res: Response, next) => {
   }
 
   if (req.path !== '/print-page' && req.path !== '/sheets/credentials') {
-    await sheetsDb.ensureInitialized(req.query.fresh === '1');
+    const isLightweightAttendanceMutation =
+      req.method === 'POST' &&
+      (req.path.startsWith('/attendance/') ||
+        req.path === '/trips/for-route' ||
+        /^\/trips\/[^/]+\/(verify|cancel)$/.test(req.path) ||
+        req.path.startsWith('/absentee-calls'));
+    await sheetsDb.ensureInitialized(req.query.fresh === '1', isLightweightAttendanceMutation);
   }
   next();
 });
@@ -1205,12 +1211,13 @@ apiRouter.get('/trips/:id/attendance', (req: Request, res: Response) => {
 });
 apiRouter.post('/attendance/batch-save', async (req: Request, res: Response) => {
   try {
-    const { entries, role } = req.body;
+    const { entries, role, tripTiming } = req.body;
     if (!Array.isArray(entries)) {
       return res.status(400).json({ error: 'Entries array is required' });
     }
-    const updated = await sheetsDb.batchSaveAttendanceObservations(entries, role);
-    res.json(updated);
+    const effectiveRole = String(role || req.headers['x-erp-user-role'] || '').trim() || undefined;
+    const result = await sheetsDb.batchSaveAttendanceObservations(entries, effectiveRole, tripTiming);
+    res.json(result);
   } catch (err: any) {
     res.status(400).json({ error: err.message });
   }
@@ -1218,7 +1225,8 @@ apiRouter.post('/attendance/batch-save', async (req: Request, res: Response) => 
 apiRouter.post('/attendance/:id/mark', async (req: Request, res: Response) => {
   try {
     const { source, value, reason, role } = req.body;
-    const updated = await sheetsDb.updateAttendanceObservation(req.params.id, source, value, undefined, reason, role);
+    const effectiveRole = String(role || req.headers['x-erp-user-role'] || '').trim() || undefined;
+    const updated = await sheetsDb.updateAttendanceObservation(req.params.id, source, value, undefined, reason, effectiveRole);
     res.json(updated);
   } catch (err: any) {
     res.status(400).json({ error: err.message });
@@ -1226,8 +1234,9 @@ apiRouter.post('/attendance/:id/mark', async (req: Request, res: Response) => {
 });
 apiRouter.post('/attendance/:id/resolve', async (req: Request, res: Response) => {
   try {
-    const { value, resolverName, reason } = req.body;
-    const updated = await sheetsDb.updateAttendanceObservation(req.params.id, 'resolve', value, resolverName, reason);
+    const { value, resolverName, reason, role } = req.body;
+    const effectiveRole = String(role || req.headers['x-erp-user-role'] || '').trim() || undefined;
+    const updated = await sheetsDb.updateAttendanceObservation(req.params.id, 'resolve', value, resolverName, reason, effectiveRole);
     res.json(updated);
   } catch (err: any) {
     res.status(400).json({ error: err.message });

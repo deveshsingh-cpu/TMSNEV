@@ -671,6 +671,9 @@ export interface TripAttendanceRecord {
   resolutionReason?: string;
   resolvedBy?: string;
   notes?: string;
+  changeReason?: string;
+  lastEditedBy?: string;
+  lastEditedAt?: string;
 }
 
 export interface FeeInvoice {

@@ -104,6 +104,19 @@ export function getCachedBootstrap(): any | null {
   }
 }
 
+export function patchCachedBootstrap(updater: (boot: any) => void) {
+  if (typeof window === 'undefined') return;
+  const cached = getCachedBootstrap();
+  if (!cached) return;
+  try {
+    const next = { ...cached };
+    updater(next);
+    saveCachedBootstrap(next);
+  } catch {
+    // ignore cache patch errors
+  }
+}
+
 export function subscribeToBootstrapUpdates(listener: ((boot: any) => void) | null) {
   bootstrapUpdateListener = listener;
 }
@@ -174,7 +187,13 @@ async function fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Resp
   }
   let nextInit: RequestInit = { ...init, headers };
   if (method !== 'GET') {
-    headers.set('X-ERP-Include-Bootstrap', '1');
+    const skipHeavyBootstrapEnvelope =
+      urlStr.includes('/api/attendance/') ||
+      urlStr.includes('/api/trips/') ||
+      urlStr.includes('/api/absentee-calls');
+    if (!skipHeavyBootstrapEnvelope) {
+      headers.set('X-ERP-Include-Bootstrap', '1');
+    }
     nextInit = { ...init, headers, cache: 'no-store' };
   }
   let res: Response;
@@ -1293,12 +1312,19 @@ export const api = {
       value: string;
       reason?: string;
     }>,
-    role?: string
-  ): Promise<TripAttendanceRecord[]> => {
+    role?: string,
+    tripTiming?: {
+      tripId: string;
+      notes?: string;
+      statusOverride?: 'Arrived' | 'Departed' | 'Completed';
+      inTime?: string;
+      outTime?: string;
+    }
+  ): Promise<{ records: TripAttendanceRecord[]; trips: DailyTrip[] }> => {
     const res = await fetch('/api/attendance/batch-save', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ entries, role }),
+      body: JSON.stringify({ entries, role, tripTiming }),
     });
     if (res.status === 404) {
       const results: TripAttendanceRecord[] = [];
@@ -1312,9 +1338,31 @@ export const api = {
         );
         results.push(single);
       }
-      return results;
+      let updatedTrips: DailyTrip[] = [];
+      if (tripTiming?.tripId) {
+        try {
+          const verified = await api.verifyTrip(
+            tripTiming.tripId,
+            role || 'Transport Staff',
+            tripTiming.notes,
+            tripTiming.statusOverride,
+            { inTime: tripTiming.inTime, outTime: tripTiming.outTime }
+          );
+          if (verified?.id) updatedTrips = [verified];
+        } catch {
+          // ignore fallback verify error
+        }
+      }
+      return { records: results, trips: updatedTrips };
     }
-    return parseApiJson(res, 'Failed to save attendance records');
+    const parsed = await parseApiJson(res, 'Failed to save attendance records');
+    if (Array.isArray(parsed)) {
+      return { records: parsed, trips: [] };
+    }
+    return {
+      records: Array.isArray(parsed?.records) ? parsed.records : [],
+      trips: Array.isArray(parsed?.trips) ? parsed.trips : [],
+    };
   },
   resolveAttendanceMismatch: async (recordId: string, value: string, resolverName: string, reason: string): Promise<TripAttendanceRecord> => {
     const res = await fetch(`/api/attendance/${encodeURIComponent(recordId)}/resolve`, {

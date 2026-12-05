@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import {
   CheckCircle, Printer, Calendar, Check, X,
   ArrowDownLeft, ArrowUpRight, FileSpreadsheet,
-  Phone, AlertTriangle, Clock, UserCheck, MessageSquare, ShieldAlert, Send
+  Phone, AlertTriangle, Clock, UserCheck, MessageSquare, ShieldAlert, Send, Loader2
 } from 'lucide-react';
 import {
   DailyTrip, TripAttendanceRecord, Route, ScheduledService, StudentMember, CampusMaster, Vehicle, UserRole, AbsenteeCallRecord
@@ -66,7 +66,14 @@ interface DailyOperationsViewProps {
       source: 'driver' | 'assistant';
       value: string;
       reason?: string;
-    }>
+    }>,
+    tripTiming?: {
+      tripId: string;
+      notes?: string;
+      statusOverride?: 'Arrived' | 'Departed' | 'Completed';
+      inTime?: string;
+      outTime?: string;
+    }
   ) => Promise<any>;
   onResolveMismatch: (recordId: string, value: string, reason: string) => Promise<any>;
   onVerifyTrip: (
@@ -397,8 +404,9 @@ export const DailyOperationsView: React.FC<DailyOperationsViewProps> = ({
     >
   >({});
   const [isSavingAttendanceBatch, setIsSavingAttendanceBatch] = useState<boolean>(false);
+  const [boardStatusFilter, setBoardStatusFilter] = useState<'all' | 'pending_only'>('all');
 
-  // Modal when Admin tries to change an already-saved attendance record
+  // Confirmation + Mandatory Reason Modal when changing an already-saved attendance record
   const [savedRecordChangeModal, setSavedRecordChangeModal] = useState<{
     mode: 'arrival' | 'departure';
     actionType: 'single' | 'all_holiday';
@@ -406,16 +414,8 @@ export const DailyOperationsView: React.FC<DailyOperationsViewProps> = ({
     savedStatus?: string;
     newStatus?: string;
     affectedCount?: number;
-  } | null>(null);
-
-  // Modal when non-Admin tries to change an already-saved attendance record
-  const [lockedRecordModal, setLockedRecordModal] = useState<{
-    studentName: string;
-    admissionNo: string;
-    savedStatus: string;
-    mode: 'arrival' | 'departure';
-    rec?: TripAttendanceRecord;
-    attemptedNewStatus?: string;
+    reason: string;
+    reasonError?: string;
   } | null>(null);
 
   // Strength mismatch remark input in Attendance window
@@ -897,8 +897,10 @@ export const DailyOperationsView: React.FC<DailyOperationsViewProps> = ({
   const proceedWithAttendanceSelectionAfterSavedCheck = (
     rec: TripAttendanceRecord,
     mode: 'arrival' | 'departure',
-    newStatus: string
+    newStatus: string,
+    preEnteredReason?: string
   ) => {
+    const cleanPreReason = preEnteredReason?.trim();
     const earlyInfo = checkRequiresEarlyArrivalConfirmation(rec, newStatus);
     if (earlyInfo) {
       setEarlyArrivalModal({
@@ -906,7 +908,9 @@ export const DailyOperationsView: React.FC<DailyOperationsViewProps> = ({
         record: rec,
         mode,
         expectedReturnDate: earlyInfo.expectedReturnDate,
-        remarks: `Arrived early on ${selectedDate} (Tentative Date: ${earlyInfo.expectedReturnDate})`,
+        remarks:
+          cleanPreReason ||
+          `Arrived early on ${selectedDate} (Tentative Date: ${earlyInfo.expectedReturnDate})`,
       });
       return;
     }
@@ -914,6 +918,10 @@ export const DailyOperationsView: React.FC<DailyOperationsViewProps> = ({
     if (mode === 'departure') {
       const arrStatus = getEffectiveArrivalStatus(rec);
       if (arrStatus !== 'Pending' && arrStatus !== newStatus && newStatus !== 'Holiday' && arrStatus !== 'Holiday') {
+        if (cleanPreReason && cleanPreReason.length >= 2) {
+          stageSingleDraftAttendance(rec, mode, newStatus, { reason: cleanPreReason });
+          return;
+        }
         setMismatchError(null);
         const existingDraft = draftAttendance[getDraftKey(rec.id, 'departure')];
         setMismatchPopup({
@@ -922,13 +930,18 @@ export const DailyOperationsView: React.FC<DailyOperationsViewProps> = ({
           admissionNo: rec.admissionNo,
           arrivalStatus: arrStatus,
           departureStatus: newStatus,
-          reason: existingDraft?.reason || rec.resolutionReason || rec.notes || '',
+          reason: existingDraft?.reason || rec.changeReason || rec.resolutionReason || rec.notes || '',
         });
         return;
       }
     }
 
-    stageSingleDraftAttendance(rec, mode, newStatus);
+    stageSingleDraftAttendance(
+      rec,
+      mode,
+      newStatus,
+      cleanPreReason ? { reason: cleanPreReason } : undefined
+    );
   };
 
   const applyAllHolidayToDraft = async (
@@ -1052,28 +1065,12 @@ export const DailyOperationsView: React.FC<DailyOperationsViewProps> = ({
     });
 
     if (alreadySavedNonHoliday.length > 0) {
-      if (!isAdmin) {
-        const pendingRecs = tripAttendanceList.filter(
-          (rec) => getSavedStatusForMode(rec, boardMode) === 'Pending'
-        );
-        if (pendingRecs.length === 0) {
-          setLockedRecordModal({
-            studentName: `${alreadySavedNonHoliday.length} Saved Member Record(s)`,
-            admissionNo: currentTrip?.routeName || 'Route',
-            savedStatus: 'Saved & Finalized',
-            mode: boardMode,
-          });
-          return;
-        }
-        applyAllHolidayToDraft(boardMode, false);
-        return;
-      }
-
       setSavedRecordChangeModal({
         mode: boardMode,
         actionType: 'all_holiday',
         affectedCount: alreadySavedNonHoliday.length,
         newStatus: 'Holiday',
+        reason: 'School Holiday',
       });
       return;
     }
@@ -1134,7 +1131,17 @@ export const DailyOperationsView: React.FC<DailyOperationsViewProps> = ({
     setTimeout(() => setStatusFeedback(null), 3500);
   };
 
-  const executeSaveAttendanceBatch = async (modeToSave: 'arrival' | 'departure' = boardMode) => {
+  const executeSaveAttendanceBatch = async (
+    modeToSave: 'arrival' | 'departure' = boardMode,
+    tripTimingOverride?: {
+      tripId: string;
+      notes?: string;
+      statusOverride?: 'Arrived' | 'Departed' | 'Completed';
+      inTime?: string;
+      outTime?: string;
+    }
+  ) => {
+    if (isReadOnly) return;
     const recordsToSave = tripAttendanceList.filter((rec) => {
       const dEntry = draftAttendance[getDraftKey(rec.id, modeToSave)];
       const savedSt = getSavedStatusForMode(rec, modeToSave);
@@ -1147,25 +1154,28 @@ export const DailyOperationsView: React.FC<DailyOperationsViewProps> = ({
       return;
     }
 
-    // Double-check role permission if any saved record is being modified (except Leave -> Present early arrival confirmation or Holiday)
-    const modifyingSaved = recordsToSave.some((rec) => {
+    // Ensure any saved record modification includes a mandatory reason (except Holiday or Early Arrival)
+    const missingReasonRec = recordsToSave.find((rec) => {
       const savedSt = getSavedStatusForMode(rec, modeToSave);
       if (savedSt === 'Pending') return false;
       const dEntry = draftAttendance[getDraftKey(rec.id, modeToSave)];
       if (savedSt === 'Leave' && dEntry?.status === 'Present' && dEntry?.earlyArrivalConfirmed) {
         return false;
       }
-      if (dEntry?.status === 'Holiday') {
-        return false;
-      }
-      return true;
+      if (dEntry?.status === 'Holiday') return false;
+      return !dEntry?.reason || dEntry.reason.trim().length < 2;
     });
-    if (modifyingSaved && !isAdmin) {
-      setLockedRecordModal({
-        studentName: 'Saved Attendance Record(s)',
-        admissionNo: currentTrip?.routeName || 'Route',
-        savedStatus: 'Finalized',
+    if (missingReasonRec) {
+      const savedSt = getSavedStatusForMode(missingReasonRec, modeToSave);
+      const dEntry = draftAttendance[getDraftKey(missingReasonRec.id, modeToSave)];
+      setSavedRecordChangeModal({
         mode: modeToSave,
+        actionType: 'single',
+        rec: missingReasonRec,
+        savedStatus: savedSt,
+        newStatus: dEntry?.status || 'Absent',
+        reason: dEntry?.reason || '',
+        reasonError: 'Please enter a valid reason for changing this already-saved attendance record.',
       });
       return;
     }
@@ -1198,7 +1208,7 @@ export const DailyOperationsView: React.FC<DailyOperationsViewProps> = ({
       });
 
       if (onBatchSaveAttendance) {
-        await onBatchSaveAttendance(batchPayload);
+        await onBatchSaveAttendance(batchPayload, tripTimingOverride);
       } else {
         for (const item of batchPayload) {
           await onMarkAttendance(item.recordId, item.source, item.value, item.reason);
@@ -1375,27 +1385,15 @@ export const DailyOperationsView: React.FC<DailyOperationsViewProps> = ({
       return;
     }
 
-    // Check if this record is ALREADY SAVED (finalized)
+    // Check if this record is ALREADY SAVED (finalized) -> Prompt confirmation + mandatory reason for all 4 operational roles
     if (savedStatus !== 'Pending') {
-      if (!isAdmin) {
-        setLockedRecordModal({
-          studentName: rec.studentName,
-          admissionNo: rec.admissionNo,
-          savedStatus,
-          mode,
-          rec,
-          attemptedNewStatus: newStatus,
-        });
-        return;
-      }
-
-      // Admin trying to change a saved record -> Prompt confirmation with Yes/Continue or Back/Discard
       setSavedRecordChangeModal({
         mode,
         actionType: 'single',
         rec,
         savedStatus,
         newStatus,
+        reason: '',
       });
       return;
     }
@@ -1405,7 +1403,21 @@ export const DailyOperationsView: React.FC<DailyOperationsViewProps> = ({
 
   const handleConfirmSavedRecordChange = () => {
     if (!savedRecordChangeModal) return;
-    const { mode, actionType, rec, newStatus } = savedRecordChangeModal;
+    const { mode, actionType, rec, newStatus, reason } = savedRecordChangeModal;
+    const cleanReason = reason.trim();
+
+    if (actionType === 'single' && cleanReason.length < 2) {
+      setSavedRecordChangeModal((prev) =>
+        prev
+          ? {
+              ...prev,
+              reasonError: 'Reason of change is mandatory (minimum 2 characters) and will be shown in Remarks.',
+            }
+          : null
+      );
+      return;
+    }
+
     setSavedRecordChangeModal(null);
 
     if (actionType === 'all_holiday') {
@@ -1414,7 +1426,7 @@ export const DailyOperationsView: React.FC<DailyOperationsViewProps> = ({
     }
 
     if (actionType === 'single' && rec && newStatus) {
-      proceedWithAttendanceSelectionAfterSavedCheck(rec, mode, newStatus);
+      proceedWithAttendanceSelectionAfterSavedCheck(rec, mode, newStatus, cleanReason);
     }
   };
 
@@ -1556,15 +1568,16 @@ export const DailyOperationsView: React.FC<DailyOperationsViewProps> = ({
           const savedSt = getSavedStatusForMode(rec, promptMode);
           return savedSt !== 'Pending' && savedSt !== 'Holiday';
         });
-        if (alreadySavedNonHoliday.length > 0 && isAdmin) {
+        if (alreadySavedNonHoliday.length > 0) {
           setSavedRecordChangeModal({
             mode: promptMode,
             actionType: 'all_holiday',
             affectedCount: alreadySavedNonHoliday.length,
             newStatus: 'Holiday',
+            reason: 'School Holiday',
           });
         } else {
-          applyAllHolidayToDraft(promptMode, isAdmin);
+          applyAllHolidayToDraft(promptMode, true);
         }
       } else if (pending.type === 'mark_pending_present') {
         setDraftAttendance((prev) => {
@@ -1581,22 +1594,14 @@ export const DailyOperationsView: React.FC<DailyOperationsViewProps> = ({
       } else if (pending.type === 'single' && pending.rec && pending.statusVal) {
         const savedSt = getSavedStatusForMode(pending.rec, promptMode);
         if (savedSt !== 'Pending') {
-          if (!isAdmin) {
-            setLockedRecordModal({
-              studentName: pending.rec.studentName,
-              admissionNo: pending.rec.admissionNo,
-              savedStatus: savedSt,
-              mode: promptMode,
-            });
-          } else {
-            setSavedRecordChangeModal({
-              mode: promptMode,
-              actionType: 'single',
-              rec: pending.rec,
-              savedStatus: savedSt,
-              newStatus: pending.statusVal,
-            });
-          }
+          setSavedRecordChangeModal({
+            mode: promptMode,
+            actionType: 'single',
+            rec: pending.rec,
+            savedStatus: savedSt,
+            newStatus: pending.statusVal,
+            reason: '',
+          });
         } else {
           proceedWithAttendanceSelectionAfterSavedCheck(pending.rec, promptMode, pending.statusVal);
         }
@@ -1606,10 +1611,16 @@ export const DailyOperationsView: React.FC<DailyOperationsViewProps> = ({
       return;
     }
 
-    // If pending action was save_batch, verify trip timing and then save batch
-    await handleMarkTripArrivalOrDeparture(mode);
+    // If pending action was save_batch, combine trip timing + batch save into ONE fast atomic request
     if (pending?.type === 'save_batch') {
-      await executeSaveAttendanceBatch(promptMode);
+      const tripTimingPayload = {
+        tripId: currentTrip.id,
+        statusOverride: mode as 'Arrived' | 'Departed',
+        notes: mode === 'Arrived' ? `Arrived at ${effectiveIn}` : `Departed at ${effectiveOut}`,
+        inTime: mode === 'Arrived' ? effectiveIn : undefined,
+        outTime: mode === 'Departed' ? effectiveOut : undefined,
+      };
+      await executeSaveAttendanceBatch(promptMode, tripTimingPayload);
     }
   };
 
@@ -2588,7 +2599,7 @@ export const DailyOperationsView: React.FC<DailyOperationsViewProps> = ({
       for (const a of tAtts) {
         const arr = String(a.driverStatus || 'Pending');
         const dep = String(a.assistantStatus || 'Pending');
-        const noteText = cleanAttendanceNoteForSummary(a.resolutionReason || a.notes);
+        const noteText = cleanAttendanceNoteForSummary(a.changeReason || a.resolutionReason || a.notes);
         const firstName = (a.studentName || '').trim().split(/\s+/)[0] || a.studentName || 'Member';
 
         if (
@@ -2897,7 +2908,23 @@ export const DailyOperationsView: React.FC<DailyOperationsViewProps> = ({
     : '';
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-5 relative">
+      {/* Global Centered Circular Progress Graphic While Saving Attendance */}
+      {(isSavingAttendanceBatch || isMarkingRoutesHoliday) && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl px-7 py-6 flex flex-col items-center gap-3.5 text-center max-w-xs w-full">
+            <div className="w-14 h-14 rounded-full bg-indigo-50 border border-indigo-200 flex items-center justify-center">
+              <Loader2 className="w-8 h-8 text-indigo-600 animate-spin" />
+            </div>
+            <div className="text-sm font-bold text-slate-900">
+              Please wait, record is getting saved...
+            </div>
+            <p className="text-xs text-slate-500">
+              Saving attendance records and syncing trip status.
+            </p>
+          </div>
+        </div>
+      )}
       {/* Unified Header & Toolbar (Scoped strictly to active Sidebar screen) */}
       <div className="bg-white p-4 rounded-2xl border border-slate-200/80 shadow-xs flex flex-col lg:flex-row lg:items-center justify-between gap-3 print:hidden">
         <div className="flex items-center gap-3 flex-wrap">
@@ -3005,7 +3032,7 @@ export const DailyOperationsView: React.FC<DailyOperationsViewProps> = ({
                         { header: 'Transport Stop', accessor: (r) => r.stopName },
                         { header: 'Arrival Status', accessor: (r) => r.driverStatus || 'Pending' },
                         { header: 'Departure Status', accessor: (r) => r.assistantStatus || 'Pending' },
-                        { header: 'Mismatch Remark', accessor: (r) => r.resolutionReason || r.notes || '—' },
+                        { header: 'Remarks / Change Reason', accessor: (r) => r.changeReason || r.resolutionReason || r.notes || '—' },
                       ]
                     : [
                         { header: 'ID / Adm No', accessor: (r) => r.admissionNo },
@@ -3014,6 +3041,7 @@ export const DailyOperationsView: React.FC<DailyOperationsViewProps> = ({
                         { header: 'Transport Stop', accessor: (r) => r.stopName },
                         { header: 'Status', accessor: (r) => r.transportStatus },
                         { header: 'Arrival Attendance', accessor: (r) => r.driverStatus || 'Pending' },
+                        { header: 'Remarks / Change Reason', accessor: (r) => r.changeReason || r.resolutionReason || r.notes || '—' },
                       ]
                 }
               />
@@ -3129,18 +3157,14 @@ export const DailyOperationsView: React.FC<DailyOperationsViewProps> = ({
                   </label>
                   <span
                     className={`text-[10px] font-bold px-1.5 py-0.5 rounded ${
-                      isAdmin
-                        ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                        : isReadOnly
+                      isReadOnly
                         ? 'bg-teal-50 text-teal-800 border border-teal-200'
-                        : 'bg-amber-50 text-amber-800 border border-amber-200'
+                        : 'bg-emerald-50 text-emerald-700 border border-emerald-200'
                     }`}
                   >
-                    {isAdmin
-                      ? 'Admin: Full Edit'
-                      : isReadOnly
+                    {isReadOnly
                       ? 'Principal: View-Only'
-                      : `${currentRole}: Mark Unmarked Only`}
+                      : `${currentRole}: Mark & Edit (Reason Req.)`}
                   </span>
                 </div>
                 <div className="flex items-center gap-2 bg-slate-50 px-3 py-2 rounded-xl border border-slate-200">
@@ -3556,6 +3580,30 @@ export const DailyOperationsView: React.FC<DailyOperationsViewProps> = ({
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
+                <div className="inline-flex items-center rounded-xl bg-slate-100 p-0.5 border border-slate-200">
+                  <button
+                    type="button"
+                    onClick={() => setBoardStatusFilter('all')}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bold cursor-pointer transition-colors ${
+                      boardStatusFilter === 'all'
+                        ? 'bg-slate-900 text-white'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    All ({tripAttendanceList.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setBoardStatusFilter('pending_only')}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bold cursor-pointer transition-colors ${
+                      boardStatusFilter === 'pending_only'
+                        ? 'bg-amber-500 text-slate-950'
+                        : 'text-amber-800 hover:text-amber-950'
+                    }`}
+                  >
+                    Unmarked / Missed ({pendingCount})
+                  </button>
+                </div>
                 {pendingCount > 0 && (
                   <button
                     type="button"
@@ -3585,7 +3633,11 @@ export const DailyOperationsView: React.FC<DailyOperationsViewProps> = ({
                       : 'bg-slate-100 text-slate-400 border border-slate-200 cursor-not-allowed'
                   }`}
                 >
-                  <Check className="w-4 h-4" />
+                  {isSavingAttendanceBatch ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Check className="w-4 h-4" />
+                  )}
                   <span>
                     {isSavingAttendanceBatch
                       ? 'Saving Attendance...'
@@ -3639,8 +3691,29 @@ export const DailyOperationsView: React.FC<DailyOperationsViewProps> = ({
                         No members assigned to this route.
                       </td>
                     </tr>
-                  ) : (
-                    tripAttendanceList.map((rec) => {
+                  ) : (() => {
+                    const filteredBoardList =
+                      boardStatusFilter === 'pending_only'
+                        ? tripAttendanceList.filter(
+                            (r) =>
+                              getSavedStatusForMode(r, boardMode) === 'Pending' ||
+                              activeBoardStatus(r) === 'Pending'
+                          )
+                        : tripAttendanceList;
+
+                    if (filteredBoardList.length === 0) {
+                      return (
+                        <tr>
+                          <td colSpan={boardMode === 'departure' ? 6 : 5} className="py-8 text-center text-slate-400">
+                            {boardStatusFilter === 'pending_only'
+                              ? 'All members on this route are already marked!'
+                              : 'No members assigned to this route.'}
+                          </td>
+                        </tr>
+                      );
+                    }
+
+                    return filteredBoardList.map((rec) => {
                       const stuObj = students.find((s) => s.id === rec.studentId);
                       const isSuspended = rec.transportStatus === 'Suspended';
                       const savedStatus = getSavedStatusForMode(rec, boardMode);
@@ -3652,13 +3725,17 @@ export const DailyOperationsView: React.FC<DailyOperationsViewProps> = ({
                       const effArrStatus = getEffectiveArrivalStatus(rec);
                       const effDepStatus = getEffectiveDepartureStatus(rec);
                       const currentMarked = boardMode === 'arrival' ? effArrStatus : effDepStatus;
+                      const isPendingMissed = savedStatus === 'Pending' && currentMarked === 'Pending';
                       const hasMismatch =
                         boardMode === 'departure' &&
                         effArrStatus !== 'Pending' &&
                         effDepStatus !== 'Pending' &&
                         effArrStatus !== effDepStatus;
                       const remarkText =
+                        draftEntry?.reason ||
                         draftAttendance[getDraftKey(rec.id, 'departure')]?.reason ||
+                        draftAttendance[getDraftKey(rec.id, 'arrival')]?.reason ||
+                        rec.changeReason ||
                         rec.resolutionReason ||
                         rec.notes ||
                         '';
@@ -3669,6 +3746,8 @@ export const DailyOperationsView: React.FC<DailyOperationsViewProps> = ({
                           className={`hover:bg-slate-50/80 transition-colors ${
                             isDraftModified
                               ? 'bg-amber-50/40'
+                              : isPendingMissed
+                              ? 'bg-rose-50/20'
                               : isSuspended
                               ? 'bg-rose-50/30'
                               : ''
@@ -3704,11 +3783,20 @@ export const DailyOperationsView: React.FC<DailyOperationsViewProps> = ({
                                     <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
                                       ✓ Saved
                                     </span>
-                                  ) : null}
+                                  ) : (
+                                    <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-amber-50 text-amber-800 border border-amber-200">
+                                      Unmarked / Missed
+                                    </span>
+                                  )}
                                 </div>
                                 <div className="text-[11px] font-mono text-slate-500">
                                   {rec.admissionNo}
                                 </div>
+                                {remarkText && (
+                                  <div className="mt-1 inline-block text-[10px] font-semibold text-amber-900 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded">
+                                    Remark: {remarkText}
+                                  </div>
+                                )}
                               </div>
                             </div>
                           </td>
@@ -3746,9 +3834,9 @@ export const DailyOperationsView: React.FC<DailyOperationsViewProps> = ({
                               >
                                 {effArrStatus === 'Pending' ? 'Not Marked' : `Arrival: ${effArrStatus}`}
                               </span>
-                              {(hasMismatch || remarkText) && (
+                              {hasMismatch && !remarkText && (
                                 <div className="mt-1 text-[10px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded">
-                                  Remark: {remarkText || 'Mismatch noted'}
+                                  Remark: Mismatch noted
                                 </div>
                               )}
                             </td>
@@ -3759,7 +3847,6 @@ export const DailyOperationsView: React.FC<DailyOperationsViewProps> = ({
                               {(['Present', 'Absent', 'Leave', 'Holiday'] as const).map((stVal) => {
                                 const shortCode = stVal[0];
                                 const isSelected = currentMarked === stVal;
-                                const isLockedForNonAdmin = isRecordSaved && !isAdmin && !isSelected;
                                 const activeColor =
                                   stVal === 'Present'
                                     ? 'bg-emerald-600 text-white shadow-2xs'
@@ -3768,15 +3855,14 @@ export const DailyOperationsView: React.FC<DailyOperationsViewProps> = ({
                                     : stVal === 'Leave'
                                     ? 'bg-amber-500 text-slate-950 shadow-2xs'
                                     : 'bg-indigo-600 text-white shadow-2xs';
-                                const hoverColor = isLockedForNonAdmin
-                                  ? 'bg-slate-100 text-slate-400 opacity-60'
-                                  : stVal === 'Present'
-                                  ? 'bg-slate-100 hover:bg-emerald-50 text-slate-700'
-                                  : stVal === 'Absent'
-                                  ? 'bg-slate-100 hover:bg-rose-50 text-slate-700'
-                                  : stVal === 'Leave'
-                                  ? 'bg-slate-100 hover:bg-amber-50 text-slate-700'
-                                  : 'bg-slate-100 hover:bg-indigo-50 text-slate-700';
+                                const hoverColor =
+                                  stVal === 'Present'
+                                    ? 'bg-slate-100 hover:bg-emerald-50 text-slate-700'
+                                    : stVal === 'Absent'
+                                    ? 'bg-slate-100 hover:bg-rose-50 text-slate-700'
+                                    : stVal === 'Leave'
+                                    ? 'bg-slate-100 hover:bg-amber-50 text-slate-700'
+                                    : 'bg-slate-100 hover:bg-indigo-50 text-slate-700';
 
                                 return (
                                   <button
@@ -3806,8 +3892,8 @@ export const DailyOperationsView: React.FC<DailyOperationsViewProps> = ({
                           </td>
                         </tr>
                       );
-                    })
-                  )}
+                    });
+                  })()}
                 </tbody>
               </table>
             </div>
@@ -3849,7 +3935,11 @@ export const DailyOperationsView: React.FC<DailyOperationsViewProps> = ({
                         : 'bg-slate-200 text-slate-400 cursor-not-allowed'
                     }`}
                   >
-                    <Check className="w-4 h-4" />
+                    {isSavingAttendanceBatch ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <Check className="w-4 h-4" />
+                    )}
                     <span>
                       {isSavingAttendanceBatch
                         ? 'Saving Attendance...'
@@ -3895,7 +3985,11 @@ export const DailyOperationsView: React.FC<DailyOperationsViewProps> = ({
                   onClick={handleSaveAttendanceClick}
                   className="px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black text-xs flex items-center gap-1.5 shadow-md cursor-pointer"
                 >
-                  <Check className="w-4 h-4" />
+                  {isSavingAttendanceBatch ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Check className="w-4 h-4" />
+                  )}
                   <span>
                     {isSavingAttendanceBatch
                       ? 'Saving...'
@@ -3906,7 +4000,7 @@ export const DailyOperationsView: React.FC<DailyOperationsViewProps> = ({
             </div>
           )}
 
-          {/* Admin Confirmation Modal: "You are trying to change a saved record" */}
+          {/* Confirmation + Mandatory Reason Modal when changing an already-saved attendance record */}
           {savedRecordChangeModal && (
             <div className="fixed inset-0 bg-slate-950/65 backdrop-blur-xs flex items-center justify-center z-50 p-4">
               <div className="bg-white rounded-2xl border border-amber-300 shadow-2xl max-w-md w-full overflow-hidden">
@@ -3914,7 +4008,7 @@ export const DailyOperationsView: React.FC<DailyOperationsViewProps> = ({
                   <div className="flex items-center gap-2">
                     <AlertTriangle className="w-5 h-5 text-slate-950 shrink-0" />
                     <h3 className="text-sm font-black uppercase tracking-wide">
-                      You are trying to change a saved record
+                      Change Saved Attendance Record
                     </h3>
                   </div>
                   <button
@@ -3929,7 +4023,7 @@ export const DailyOperationsView: React.FC<DailyOperationsViewProps> = ({
                 <div className="p-5 space-y-4 text-xs">
                   <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 space-y-2 text-amber-950">
                     <p className="font-bold text-sm text-slate-900">
-                      You are trying to change a saved attendance record.
+                      You are updating an already-saved attendance record.
                     </p>
                     {savedRecordChangeModal.actionType === 'single' && savedRecordChangeModal.rec ? (
                       <div className="space-y-1.5 pt-1">
@@ -3959,12 +4053,60 @@ export const DailyOperationsView: React.FC<DailyOperationsViewProps> = ({
                         <strong>{savedRecordChangeModal.newStatus}</strong> will modify saved records.
                       </p>
                     )}
-                    <p className="pt-1 text-slate-700 font-medium">
-                      Press <strong>Yes / Continue</strong> to continue with the changes (and click{' '}
-                      <strong>Save Attendance</strong> to finalize), or press{' '}
-                      <strong>Back / Discard</strong> to discard the changes.
-                    </p>
                   </div>
+
+                  {savedRecordChangeModal.actionType === 'single' && (
+                    <div className="space-y-2">
+                      <label className="block font-bold text-slate-800">
+                        Mandatory Reason for Change (Shown in Remarks) *
+                      </label>
+                      <div className="flex flex-wrap gap-1.5">
+                        {[
+                          'Marked wrong status by mistake',
+                          'Student boarded / returned by school transport',
+                          'Picked up / dropped by parent',
+                          'Student on approved leave',
+                        ].map((preset) => (
+                          <button
+                            key={preset}
+                            type="button"
+                            onClick={() =>
+                              setSavedRecordChangeModal((prev) =>
+                                prev ? { ...prev, reason: preset, reasonError: undefined } : prev
+                              )
+                            }
+                            className={`px-2 py-1 rounded-lg border text-[11px] font-semibold cursor-pointer ${
+                              savedRecordChangeModal.reason === preset
+                                ? 'bg-slate-900 text-amber-400 border-slate-900'
+                                : 'bg-slate-100 text-slate-700 border-slate-200 hover:bg-slate-200'
+                            }`}
+                          >
+                            {preset}
+                          </button>
+                        ))}
+                      </div>
+                      <textarea
+                        rows={2}
+                        required
+                        value={savedRecordChangeModal.reason}
+                        onChange={(e) =>
+                          setSavedRecordChangeModal((prev) =>
+                            prev ? { ...prev, reason: e.target.value, reasonError: undefined } : prev
+                          )
+                        }
+                        placeholder="Enter reason why this saved attendance is being changed..."
+                        className="w-full p-2.5 border border-slate-300 rounded-xl bg-white focus:outline-none focus:ring-2 focus:ring-amber-500"
+                      />
+                      {savedRecordChangeModal.reasonError && (
+                        <div className="text-[11px] font-bold text-rose-700">
+                          {savedRecordChangeModal.reasonError}
+                        </div>
+                      )}
+                      <p className="text-[11px] text-slate-500">
+                        Press <strong>Yes / Continue</strong> and then click <strong>Save Attendance</strong> to save this change with remarks.
+                      </p>
+                    </div>
+                  )}
 
                   <div className="flex items-center justify-end gap-2.5 pt-1">
                     <button
@@ -3976,102 +4118,15 @@ export const DailyOperationsView: React.FC<DailyOperationsViewProps> = ({
                     </button>
                     <button
                       type="button"
+                      disabled={
+                        savedRecordChangeModal.actionType === 'single' &&
+                        savedRecordChangeModal.reason.trim().length < 2
+                      }
                       onClick={handleConfirmSavedRecordChange}
-                      className="px-5 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-amber-400 font-bold text-xs cursor-pointer shadow-xs"
+                      className="px-5 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-amber-400 font-bold text-xs cursor-pointer shadow-xs"
                     >
                       Yes / Continue
                     </button>
-                  </div>
-                </div>
-              </div>
-            </div>
-          )}
-
-          {/* Non-Admin Locked Record Modal (With Option to Send Change Request to Admin) */}
-          {lockedRecordModal && (
-            <div className="fixed inset-0 bg-slate-950/65 backdrop-blur-xs flex items-center justify-center z-50 p-4">
-              <div className="bg-white rounded-2xl border border-rose-200 shadow-2xl max-w-md w-full overflow-hidden">
-                <div className="bg-rose-600 text-white px-5 py-4 flex items-center justify-between">
-                  <div className="flex items-center gap-2">
-                    <AlertTriangle className="w-5 h-5 text-white shrink-0" />
-                    <h3 className="text-sm font-black uppercase tracking-wide">
-                      Saved Record Locked — Request Admin Change
-                    </h3>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setLockedRecordModal(null)}
-                    className="text-white/80 hover:text-white p-1 cursor-pointer"
-                  >
-                    <X className="w-4 h-4" />
-                  </button>
-                </div>
-
-                <div className="p-5 space-y-4 text-xs">
-                  <div className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 space-y-1.5 text-rose-950">
-                    <p className="font-bold text-sm">
-                      Already-marked attendance cannot be changed directly by {currentRole}.
-                    </p>
-                    <p className="text-rose-900">
-                      Attendance for <strong>{lockedRecordModal.studentName}</strong> (
-                      {lockedRecordModal.admissionNo}) is already marked and saved as{' '}
-                      <strong>{lockedRecordModal.savedStatus}</strong>. You can only mark unmarked
-                      (Pending) members directly, or send a <strong>Change Request to Admin</strong>.
-                    </p>
-                  </div>
-                  <div className="flex flex-wrap items-center justify-end gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setLockedRecordModal(null)}
-                      className="px-4 py-2 rounded-xl border border-slate-300 text-slate-700 font-bold text-xs cursor-pointer hover:bg-slate-50"
-                    >
-                      Skip / Back
-                    </button>
-                    {lockedRecordModal.rec && onSubmitAttendanceChangeRequest && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const r = lockedRecordModal.rec!;
-                          const stu = students.find((s) => s.id === r.studentId);
-                          const stuCampus: 'Sr' | 'Jr' =
-                            getStudentCampusCode(stu || ({} as StudentMember)) === 'Jr'
-                              ? 'Jr'
-                              : 'Sr';
-                          setChangeRequestModalTarget({
-                            studentId: r.studentId,
-                            studentName: r.studentName,
-                            admissionNo: r.admissionNo,
-                            classSection: r.classSection,
-                            routeId: selectedRouteObj?.id || '',
-                            routeCode: selectedRouteObj?.code || currentTrip?.routeName || '',
-                            campus: stuCampus,
-                            date: selectedDate,
-                            tripId: r.tripId,
-                            recordId: r.id,
-                            currentArrivalStatus: r.driverStatus || 'Pending',
-                            currentDepartureStatus: r.assistantStatus || 'Pending',
-                            proposedArrivalStatus:
-                              lockedRecordModal.mode === 'arrival'
-                                ? ((lockedRecordModal.attemptedNewStatus as any) ||
-                                    r.driverStatus ||
-                                    'Present')
-                                : r.driverStatus || 'Present',
-                            proposedDepartureStatus:
-                              lockedRecordModal.mode === 'departure'
-                                ? ((lockedRecordModal.attemptedNewStatus as any) ||
-                                    r.assistantStatus ||
-                                    'Present')
-                                : r.assistantStatus || 'Present',
-                            reason: '',
-                          });
-                          setLockedRecordModal(null);
-                        }}
-                        className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-amber-400 font-bold text-xs cursor-pointer flex items-center gap-1.5 shadow-xs"
-                      >
-                        <Send className="w-3.5 h-3.5" />
-                        <span>Send Request for Change to Admin</span>
-                      </button>
-                    )}
                   </div>
                 </div>
               </div>
@@ -6470,17 +6525,22 @@ export const DailyOperationsView: React.FC<DailyOperationsViewProps> = ({
 
             if (entries.length === 0) return;
 
-            if (onBatchSaveAttendance) {
-              await onBatchSaveAttendance(entries);
-            } else {
-              for (const entry of entries) {
-                await onMarkAttendance(entry.recordId, entry.source, entry.value, entry.reason);
+            setIsSavingAttendanceBatch(true);
+            try {
+              if (onBatchSaveAttendance) {
+                await onBatchSaveAttendance(entries);
+              } else {
+                for (const entry of entries) {
+                  await onMarkAttendance(entry.recordId, entry.source, entry.value, entry.reason);
+                }
               }
+              setStatusFeedback(
+                `✓ Marked unmarked ${shift} attendance as ${statusValue} for ${item.student.name} (${item.route.code}) without altering already-marked records.`
+              );
+              setTimeout(() => setStatusFeedback(null), 4000);
+            } finally {
+              setIsSavingAttendanceBatch(false);
             }
-            setStatusFeedback(
-              `✓ Marked unmarked ${shift} attendance as ${statusValue} for ${item.student.name} (${item.route.code}) without altering already-marked records.`
-            );
-            setTimeout(() => setStatusFeedback(null), 4000);
           };
 
           const handleBulkMarkRouteUnmarkedAsPresent = async (
@@ -6530,17 +6590,22 @@ export const DailyOperationsView: React.FC<DailyOperationsViewProps> = ({
               return;
             }
 
-            if (onBatchSaveAttendance) {
-              await onBatchSaveAttendance(entries);
-            } else {
-              for (const entry of entries) {
-                await onMarkAttendance(entry.recordId, entry.source, entry.value, entry.reason);
+            setIsSavingAttendanceBatch(true);
+            try {
+              if (onBatchSaveAttendance) {
+                await onBatchSaveAttendance(entries);
+              } else {
+                for (const entry of entries) {
+                  await onMarkAttendance(entry.recordId, entry.source, entry.value, entry.reason);
+                }
               }
+              setStatusFeedback(
+                `✓ Marked ${entries.length} unmarked attendance entry/entries as Present without altering any already-marked records.`
+              );
+              setTimeout(() => setStatusFeedback(null), 4500);
+            } finally {
+              setIsSavingAttendanceBatch(false);
             }
-            setStatusFeedback(
-              `✓ Marked ${entries.length} unmarked attendance entry/entries as Present without altering any already-marked records.`
-            );
-            setTimeout(() => setStatusFeedback(null), 4500);
           };
 
           return (
@@ -6875,9 +6940,7 @@ export const DailyOperationsView: React.FC<DailyOperationsViewProps> = ({
                       <p className="text-[11px] text-slate-300">
                         Date: {discrepancyDate} •{' '}
                         {discrepancyCategoryTab === 'status_mismatch'
-                          ? isAdmin
-                            ? 'Admin can directly update status or approve change requests.'
-                            : `${currentRole} cannot alter already-marked attendance directly — click "Request Change to Admin" or "Skip".`
+                          ? `${currentRole} can edit saved attendance with a mandatory reason (shown in Remarks).`
                           : 'Click P / A / L to mark ONLY the unmarked shift without altering any already-marked attendance.'}
                       </p>
                     </div>
@@ -7117,11 +7180,7 @@ export const DailyOperationsView: React.FC<DailyOperationsViewProps> = ({
                                           className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-[11px] cursor-pointer inline-flex items-center gap-1"
                                         >
                                           <Send className="w-3 h-3" />
-                                          <span>
-                                            {isAdmin
-                                              ? 'Direct Change / Override'
-                                              : 'Request Change to Admin'}
-                                          </span>
+                                          <span>Edit Attendance (Reason Req.)</span>
                                         </button>
                                       )}
                                     </div>
@@ -7269,9 +7328,7 @@ export const DailyOperationsView: React.FC<DailyOperationsViewProps> = ({
               <div className="flex items-center gap-2">
                 <Send className="w-4 h-4 text-amber-400" />
                 <h3 className="text-sm font-black">
-                  {isAdmin
-                    ? 'Admin Direct Attendance Change'
-                    : 'Send Attendance Change Request to Admin'}
+                  Edit / Update Attendance (Mandatory Reason)
                 </h3>
               </div>
               <button
@@ -7286,80 +7343,60 @@ export const DailyOperationsView: React.FC<DailyOperationsViewProps> = ({
             <form
               onSubmit={async (e) => {
                 e.preventDefault();
-                if (!changeRequestModalTarget.reason.trim()) return;
-                if (isAdmin) {
-                  // Admin applies change directly
-                  const entries: Array<{
-                    recordId: string;
-                    source: 'driver' | 'assistant';
-                    value: string;
-                    reason?: string;
-                  }> = [];
-                  if (
-                    changeRequestModalTarget.proposedArrivalStatus &&
-                    changeRequestModalTarget.proposedArrivalStatus !== 'Pending'
-                  ) {
-                    entries.push({
-                      recordId: changeRequestModalTarget.recordId,
-                      source: 'driver',
-                      value: changeRequestModalTarget.proposedArrivalStatus,
-                      reason: changeRequestModalTarget.reason.trim(),
-                    });
-                  }
-                  if (
-                    changeRequestModalTarget.proposedDepartureStatus &&
-                    changeRequestModalTarget.proposedDepartureStatus !== 'Pending'
-                  ) {
-                    entries.push({
-                      recordId: changeRequestModalTarget.recordId,
-                      source: 'assistant',
-                      value: changeRequestModalTarget.proposedDepartureStatus,
-                      reason: changeRequestModalTarget.reason.trim(),
-                    });
-                  }
-                  if (entries.length > 0) {
-                    if (onBatchSaveAttendance) {
-                      await onBatchSaveAttendance(entries);
-                    } else {
-                      for (const ent of entries) {
-                        await onMarkAttendance(ent.recordId, ent.source, ent.value, ent.reason);
-                      }
-                    }
-                  }
-                  setStatusFeedback(
-                    `✓ Updated attendance for ${changeRequestModalTarget.studentName}.`
-                  );
-                  setTimeout(() => setStatusFeedback(null), 4000);
+                const cleanReason = changeRequestModalTarget.reason.trim();
+                if (cleanReason.length < 2 || isReadOnly) return;
+
+                const entries: Array<{
+                  recordId: string;
+                  source: 'driver' | 'assistant';
+                  value: string;
+                  reason?: string;
+                }> = [];
+                if (
+                  changeRequestModalTarget.proposedArrivalStatus &&
+                  changeRequestModalTarget.proposedArrivalStatus !== 'Pending' &&
+                  changeRequestModalTarget.proposedArrivalStatus !== changeRequestModalTarget.currentArrivalStatus
+                ) {
+                  entries.push({
+                    recordId: changeRequestModalTarget.recordId,
+                    source: 'driver',
+                    value: changeRequestModalTarget.proposedArrivalStatus,
+                    reason: cleanReason,
+                  });
+                }
+                if (
+                  changeRequestModalTarget.proposedDepartureStatus &&
+                  changeRequestModalTarget.proposedDepartureStatus !== 'Pending' &&
+                  changeRequestModalTarget.proposedDepartureStatus !== changeRequestModalTarget.currentDepartureStatus
+                ) {
+                  entries.push({
+                    recordId: changeRequestModalTarget.recordId,
+                    source: 'assistant',
+                    value: changeRequestModalTarget.proposedDepartureStatus,
+                    reason: cleanReason,
+                  });
+                }
+                if (entries.length === 0) {
                   setChangeRequestModalTarget(null);
                   return;
                 }
-
-                if (onSubmitAttendanceChangeRequest) {
-                  onSubmitAttendanceChangeRequest({
-                    recordId: changeRequestModalTarget.recordId,
-                    tripId: changeRequestModalTarget.tripId,
-                    date: changeRequestModalTarget.date,
-                    routeId: changeRequestModalTarget.routeId,
-                    routeCode: changeRequestModalTarget.routeCode,
-                    campus: changeRequestModalTarget.campus,
-                    studentId: changeRequestModalTarget.studentId,
-                    studentName: changeRequestModalTarget.studentName,
-                    admissionNo: changeRequestModalTarget.admissionNo,
-                    classSection: changeRequestModalTarget.classSection,
-                    currentArrivalStatus: changeRequestModalTarget.currentArrivalStatus,
-                    currentDepartureStatus: changeRequestModalTarget.currentDepartureStatus,
-                    proposedArrivalStatus: changeRequestModalTarget.proposedArrivalStatus,
-                    proposedDepartureStatus: changeRequestModalTarget.proposedDepartureStatus,
-                    reason: changeRequestModalTarget.reason.trim(),
-                    requestedBy: currentRole,
-                    requestedByRole: currentRole,
-                  });
+                setIsSavingAttendanceBatch(true);
+                try {
+                  if (onBatchSaveAttendance) {
+                    await onBatchSaveAttendance(entries);
+                  } else {
+                    for (const ent of entries) {
+                      await onMarkAttendance(ent.recordId, ent.source, ent.value, ent.reason);
+                    }
+                  }
                   setStatusFeedback(
-                    `✓ Sent attendance change request for ${changeRequestModalTarget.studentName} to Admin for approval.`
+                    `✓ Updated attendance for ${changeRequestModalTarget.studentName} with remark.`
                   );
                   setTimeout(() => setStatusFeedback(null), 4000);
+                  setChangeRequestModalTarget(null);
+                } finally {
+                  setIsSavingAttendanceBatch(false);
                 }
-                setChangeRequestModalTarget(null);
               }}
               className="p-5 space-y-4 text-xs"
             >
@@ -7466,9 +7503,10 @@ export const DailyOperationsView: React.FC<DailyOperationsViewProps> = ({
                 </button>
                 <button
                   type="submit"
-                  className="px-4 py-2 bg-slate-900 hover:bg-slate-800 text-amber-400 font-bold rounded-xl cursor-pointer shadow-xs"
+                  disabled={isSavingAttendanceBatch || changeRequestModalTarget.reason.trim().length < 2}
+                  className="px-4 py-2 bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-amber-400 font-bold rounded-xl cursor-pointer shadow-xs"
                 >
-                  {isAdmin ? 'Apply Attendance Change' : 'Submit Request to Admin'}
+                  Save Change &amp; Remark
                 </button>
               </div>
             </form>

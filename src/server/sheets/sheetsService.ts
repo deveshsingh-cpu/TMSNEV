@@ -219,6 +219,7 @@ export class SheetsDatabaseManager {
   private lastConnectedState = false;
   private lastMaintenanceRunAt = 0;
   private pendingRemoteSync = false;
+  private pendingRemoteOnlyTabs: Set<string> | null = new Set<string>();
   private isFlushingRemoteSync = false;
   private remoteSyncTimer: any = null;
   private explicitlyDeletedIds = new Set<string>();
@@ -243,13 +244,16 @@ export class SheetsDatabaseManager {
     return !this.isGoogleConfigured || this.hasHydratedFromSheets;
   }
 
-  public async ensureInitialized(forceFresh = false): Promise<void> {
+  public async ensureInitialized(forceFresh = false, lightweightIfHydrated = false): Promise<void> {
     const isColdStartHydration = this.isGoogleConfigured && !this.hasHydratedFromSheets;
     const work = (async () => {
       try {
         await this.initPromise;
         await this.writeQueue;
         if (this.isGoogleConfigured) {
+          if (lightweightIfHydrated && this.hasHydratedFromSheets) {
+            return;
+          }
           const recentlyWroteLocally =
             this.pendingRemoteSync ||
             this.isFlushingRemoteSync ||
@@ -1630,16 +1634,24 @@ export class SheetsDatabaseManager {
     }
   }
 
-  private enqueueWrite<T>(task: () => Promise<T>): Promise<T> {
+  private enqueueWrite<T>(
+    task: () => Promise<T>,
+    options?: { skipStaleFullHydrate?: boolean }
+  ): Promise<T> {
     this.queueCount++;
     const execution = this.writeQueue.then(async () => {
       try {
         await this.initPromise;
         const activelySyncingLocally = this.pendingRemoteSync || this.isFlushingRemoteSync;
+        const canSkipFullHydrate =
+          Boolean(options?.skipStaleFullHydrate) &&
+          this.hasHydratedFromSheets &&
+          this.lastHydratedAt > 0 &&
+          Date.now() - this.lastHydratedAt < 300000;
         if (
           this.isGoogleConfigured &&
           (!this.hasHydratedFromSheets ||
-            (!activelySyncingLocally && Date.now() - this.lastHydratedAt > 15000))
+            (!canSkipFullHydrate && !activelySyncingLocally && Date.now() - this.lastHydratedAt > 15000))
         ) {
           await this.hydrateFromGoogleSheets(true);
         }
@@ -2009,7 +2021,7 @@ export class SheetsDatabaseManager {
     }
 
     if (!waitForRemote && !process.env.VERCEL) {
-      this.scheduleBackgroundGoogleSheetsFlush();
+      this.scheduleBackgroundGoogleSheetsFlush(onlyTabs);
       return {
         success: true,
         message: `Saved locally and queued background sync to Google Spreadsheet "${this.spreadsheetTitle}".`,
@@ -2032,7 +2044,14 @@ export class SheetsDatabaseManager {
     return this.flushToGoogleSheetsRemote(onlyTabs);
   }
 
-  private scheduleBackgroundGoogleSheetsFlush() {
+  private scheduleBackgroundGoogleSheetsFlush(onlyTabs?: string[]) {
+    if (!this.pendingRemoteSync) {
+      this.pendingRemoteOnlyTabs = onlyTabs && onlyTabs.length > 0 ? new Set(onlyTabs) : null;
+    } else if (!onlyTabs || onlyTabs.length === 0) {
+      this.pendingRemoteOnlyTabs = null;
+    } else if (this.pendingRemoteOnlyTabs !== null) {
+      onlyTabs.forEach(t => this.pendingRemoteOnlyTabs!.add(t));
+    }
     this.pendingRemoteSync = true;
     if (this.remoteSyncTimer) {
       clearTimeout(this.remoteSyncTimer);
@@ -2051,7 +2070,12 @@ export class SheetsDatabaseManager {
     try {
       while (this.pendingRemoteSync) {
         this.pendingRemoteSync = false;
-        await this.flushToGoogleSheetsRemote();
+        const tabsToFlush =
+          this.pendingRemoteOnlyTabs && this.pendingRemoteOnlyTabs.size > 0
+            ? Array.from(this.pendingRemoteOnlyTabs)
+            : undefined;
+        this.pendingRemoteOnlyTabs = new Set<string>();
+        await this.flushToGoogleSheetsRemote(tabsToFlush);
       }
     } finally {
       this.isFlushingRemoteSync = false;
@@ -13183,9 +13207,9 @@ export class SheetsDatabaseManager {
           a.driverStatus !== a.assistantStatus
       ).length;
 
-      await this.internalSyncToGoogleSheets();
+      await this.internalSyncToGoogleSheets(false, ['Trip_Attendance', 'Daily_Trips']);
       return { trip, attendance: existingAtt };
-    });
+    }, { skipStaleFullHydrate: true });
   }
 
   public getTripAttendance(tripId: string) {
@@ -13285,12 +13309,29 @@ export class SheetsDatabaseManager {
 
     if (!rec) throw new Error('Attendance record could not be matched to an active member.');
 
+    const allowedAttendanceRoles = new Set([
+      'Admin',
+      'Transport Coordinator',
+      'Transport Assistant',
+      'Attendance Incharge',
+    ]);
+    const normalizedRole = String(role || '').trim();
+    if (normalizedRole === 'Principal') {
+      throw new Error('View-Only Account: Principal cannot mark or modify attendance records.');
+    }
+    if (normalizedRole && !allowedAttendanceRoles.has(normalizedRole)) {
+      throw new Error(`Role "${normalizedRole}" is not authorized to mark or modify attendance.`);
+    }
+
     const tripForValidation = this.trips.find(t => t.id === rec!.tripId);
     const nowTimeHHMM = new Date().toLocaleTimeString([], {
       hour: '2-digit',
       minute: '2-digit',
       hour12: false,
     });
+    const cleanReasonInput = typeof reason === 'string' ? reason.trim() : '';
+    let savedEditRemarkApplied: string | null = null;
+
     if (source === 'driver') {
       if (tripForValidation && value !== 'Holiday') {
         if (!tripForValidation.inTime) {
@@ -13298,31 +13339,36 @@ export class SheetsDatabaseManager {
         }
         if (tripForValidation.status === 'Ready' || tripForValidation.status === 'Planned') {
           tripForValidation.status = 'Arrived';
-          tripForValidation.verifiedBy = tripForValidation.verifiedBy || role || 'Transport Assistant';
+          tripForValidation.verifiedBy = tripForValidation.verifiedBy || normalizedRole || 'Transport Assistant';
           tripForValidation.verifiedAt = tripForValidation.verifiedAt || new Date().toISOString();
         }
       }
-      const isLeaveToPresentEarlyArrival =
-        rec.driverStatus === 'Leave' && value === 'Present';
+      const prevStatus = rec.driverStatus || 'Pending';
+      const isLeaveToPresentEarlyArrival = prevStatus === 'Leave' && value === 'Present';
       const isMarkingHoliday = value === 'Holiday';
-      if (
-        rec.driverStatus &&
-        rec.driverStatus !== 'Pending' &&
-        rec.driverStatus !== value &&
-        !isLeaveToPresentEarlyArrival &&
-        !isMarkingHoliday &&
-        role &&
-        role !== 'Admin'
-      ) {
+      const isSavedRecordEdited =
+        Boolean(prevStatus && prevStatus !== 'Pending' && prevStatus !== value && !isMarkingHoliday);
+      if (isSavedRecordEdited && !isLeaveToPresentEarlyArrival && cleanReasonInput.length < 2) {
         throw new Error(
-          'Saved attendance record can be changed by Admin only.'
+          `Reason for change is mandatory when changing already-saved Arrival attendance (${prevStatus} → ${value}) for ${rec.studentName}.`
         );
       }
-      rec.driverStatus = value as any;
-      if (reason !== undefined) {
-        rec.resolutionReason = reason;
-        rec.notes = reason;
+      if (isSavedRecordEdited && cleanReasonInput.length >= 2) {
+        const actorLabel = normalizedRole || 'Staff';
+        const formatted = cleanReasonInput.startsWith('Changed ')
+          ? cleanReasonInput
+          : `Changed Arrival (${prevStatus}→${value}) by ${actorLabel}: ${cleanReasonInput}`;
+        rec.changeReason = formatted;
+        rec.resolutionReason = formatted;
+        rec.notes = formatted;
+        rec.lastEditedBy = actorLabel;
+        rec.lastEditedAt = new Date().toISOString();
+        savedEditRemarkApplied = formatted;
+      } else if (reason !== undefined && !isMarkingHoliday) {
+        rec.resolutionReason = cleanReasonInput;
+        rec.notes = cleanReasonInput;
       }
+      rec.driverStatus = value as any;
     } else if (source === 'assistant') {
       if (tripForValidation && value !== 'Holiday') {
         if (!tripForValidation.outTime) {
@@ -13334,35 +13380,40 @@ export class SheetsDatabaseManager {
           tripForValidation.status !== 'Verified'
         ) {
           tripForValidation.status = 'Departed';
-          tripForValidation.verifiedBy = tripForValidation.verifiedBy || role || 'Transport Assistant';
+          tripForValidation.verifiedBy = tripForValidation.verifiedBy || normalizedRole || 'Transport Assistant';
           tripForValidation.verifiedAt = tripForValidation.verifiedAt || new Date().toISOString();
         }
       }
-      const isLeaveToPresentEarlyArrival =
-        rec.assistantStatus === 'Leave' && value === 'Present';
+      const prevStatus = rec.assistantStatus || 'Pending';
+      const isLeaveToPresentEarlyArrival = prevStatus === 'Leave' && value === 'Present';
       const isMarkingHoliday = value === 'Holiday';
-      if (
-        rec.assistantStatus &&
-        rec.assistantStatus !== 'Pending' &&
-        rec.assistantStatus !== value &&
-        !isLeaveToPresentEarlyArrival &&
-        !isMarkingHoliday &&
-        role &&
-        role !== 'Admin'
-      ) {
+      const isSavedRecordEdited =
+        Boolean(prevStatus && prevStatus !== 'Pending' && prevStatus !== value && !isMarkingHoliday);
+      if (isSavedRecordEdited && !isLeaveToPresentEarlyArrival && cleanReasonInput.length < 2) {
         throw new Error(
-          'Saved attendance record can be changed by Admin only.'
+          `Reason for change is mandatory when changing already-saved Departure attendance (${prevStatus} → ${value}) for ${rec.studentName}.`
         );
       }
-      rec.assistantStatus = value as any;
-      if (reason !== undefined) {
-        rec.resolutionReason = reason;
-        rec.notes = reason;
+      if (isSavedRecordEdited && cleanReasonInput.length >= 2) {
+        const actorLabel = normalizedRole || 'Staff';
+        const formatted = cleanReasonInput.startsWith('Changed ')
+          ? cleanReasonInput
+          : `Changed Departure (${prevStatus}→${value}) by ${actorLabel}: ${cleanReasonInput}`;
+        rec.changeReason = formatted;
+        rec.resolutionReason = formatted;
+        rec.notes = formatted;
+        rec.lastEditedBy = actorLabel;
+        rec.lastEditedAt = new Date().toISOString();
+        savedEditRemarkApplied = formatted;
+      } else if (reason !== undefined && !isMarkingHoliday) {
+        rec.resolutionReason = cleanReasonInput;
+        rec.notes = cleanReasonInput;
       }
+      rec.assistantStatus = value as any;
     } else if (source === 'resolve') {
       rec.resolvedBy = resolverName;
-      rec.resolutionReason = reason !== undefined ? reason : rec.resolutionReason;
-      rec.notes = reason !== undefined ? reason : rec.notes;
+      rec.resolutionReason = reason !== undefined ? cleanReasonInput : rec.resolutionReason;
+      rec.notes = reason !== undefined ? cleanReasonInput : rec.notes;
     }
 
     // If all records on this trip are Holiday, Arrival & Departure times are not applicable
@@ -13390,12 +13441,23 @@ export class SheetsDatabaseManager {
       rec.resolvedStatus = 'Pending';
     }
 
-    // Rule: Remarks needed ONLY if Arrival and Departure differ; no remarks needed when both are same
+    // Rule: Clear transient mismatch/pending notes when Arrival === Departure, EXCEPT preserve mandatory post-save edit reasons
     if (arr !== 'Pending' && dep !== 'Pending') {
       if (arr === dep) {
         rec.reconciliationStatus = arr === 'Present' ? 'Matched_Present' : 'Matched_Absent';
-        rec.resolutionReason = '';
-        rec.notes = '';
+        if (arr === 'Holiday' && dep === 'Holiday') {
+          rec.changeReason = undefined;
+          rec.resolutionReason = '';
+          rec.notes = '';
+        } else if (rec.changeReason || savedEditRemarkApplied) {
+          const preservedReason = savedEditRemarkApplied || rec.changeReason || '';
+          rec.changeReason = preservedReason;
+          rec.resolutionReason = preservedReason;
+          rec.notes = preservedReason;
+        } else {
+          rec.resolutionReason = '';
+          rec.notes = '';
+        }
       } else {
         rec.reconciliationStatus =
           rec.resolutionReason && rec.resolutionReason.trim().length > 0
@@ -13434,7 +13496,12 @@ export class SheetsDatabaseManager {
           a.driverStatus !== a.assistantStatus
       ).length;
       const memberMismatchNotes = tripAtts
-        .filter(a => a.driverStatus !== 'Pending' && a.assistantStatus !== 'Pending' && a.driverStatus !== a.assistantStatus && (a.resolutionReason || a.notes))
+        .filter(
+          a =>
+            (a.changeReason ||
+              (a.driverStatus !== 'Pending' && a.assistantStatus !== 'Pending' && a.driverStatus !== a.assistantStatus)) &&
+            (a.resolutionReason || a.notes)
+        )
         .map(a => `${a.studentName.split(' ')[0]}: ${a.resolutionReason || a.notes}`)
         .join('; ');
       if (memberMismatchNotes && !trip.strengthMismatchRemark) {
@@ -13462,9 +13529,99 @@ export class SheetsDatabaseManager {
         reason,
         role
       );
-      await this.internalSyncToGoogleSheets();
+      await this.internalSyncToGoogleSheets(false, ['Trip_Attendance', 'Daily_Trips']);
       return rec;
-    });
+    }, { skipStaleFullHydrate: true });
+  }
+
+  private applyTripTimingInternal(
+    tripId: string,
+    verifiedBy: string,
+    notes?: string,
+    statusOverride?: 'Arrived' | 'Departed' | 'Completed',
+    timingPayload?: {
+      inTime?: string;
+      outTime?: string;
+      inStrength?: number;
+      outStrength?: number;
+      strengthMismatchRemark?: string;
+    }
+  ): DailyTrip {
+    let trip = this.trips.find(t => t.id === tripId);
+    if (!trip && tripId.startsWith('dt-') && tripId.length > 14) {
+      const datePart = tripId.slice(-10);
+      const routeIdPart = tripId.slice(3, -11);
+      const route = this.routes.find(r => r.id === routeIdPart || r.code === routeIdPart);
+      if (route) {
+        const veh = this.vehicles.find(v => v.id === route.vehicleId || v.registrationNumber === route.vehicleNumber);
+        const routeStudents = this.getStudentsForRoute(route);
+        trip = {
+          id: `dt-${route.id}-${datePart}`,
+          date: datePart,
+          campus: route.campus,
+          routeId: route.id,
+          routeName: route.code,
+          vehicleId: route.vehicleId,
+          vehicleNumber: route.vehicleNumber,
+          driverName: veh?.assignedDriverName || 'Assigned Driver',
+          helperName: veh?.assignedHelperName,
+          tripNumber: route.tripNumber,
+          shiftName: `Trip ${route.tripNumber} — ${route.name || route.code}`,
+          status: 'Ready',
+          rosterCount: routeStudents.length,
+          presentCount: 0,
+          absentCount: 0,
+          mismatchCount: 0,
+          plannedStartTime: '06:40 AM',
+          plannedEndTime: '07:30 AM',
+        };
+        this.trips.push(trip);
+      }
+    }
+    if (!trip) throw new Error('Trip not found');
+    const nowTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
+    const matchingTrips = this.trips.filter(
+      t =>
+        t.id === trip!.id ||
+        (t.date === trip!.date &&
+          ((trip!.routeId && t.routeId === trip!.routeId) ||
+            (trip!.routeName && t.routeName === trip!.routeName)))
+    );
+    const tripAtts = this.attendance.filter(a => a.tripId === trip!.id);
+    const anyArrivalMarked = tripAtts.some(a => a.driverStatus && a.driverStatus !== 'Pending');
+    const anyDepartureMarked = tripAtts.some(a => a.assistantStatus && a.assistantStatus !== 'Pending');
+
+    for (const targetTrip of matchingTrips) {
+      targetTrip.verifiedBy = verifiedBy;
+      targetTrip.verifiedAt = new Date().toISOString();
+      if (statusOverride) targetTrip.status = statusOverride;
+      if (notes !== undefined) targetTrip.notes = notes;
+
+      if (statusOverride === 'Arrived' && !targetTrip.inTime && !timingPayload?.inTime) {
+        targetTrip.inTime = nowTime;
+      }
+      if (statusOverride === 'Departed' && !targetTrip.outTime && !timingPayload?.outTime) {
+        targetTrip.outTime = nowTime;
+      }
+      if (timingPayload) {
+        if (timingPayload.inTime !== undefined) targetTrip.inTime = timingPayload.inTime;
+        if (timingPayload.outTime !== undefined) targetTrip.outTime = timingPayload.outTime;
+        if (anyArrivalMarked) {
+          targetTrip.inStrength = tripAtts.filter(a => a.driverStatus === 'Present').length;
+        } else if (timingPayload.inStrength !== undefined) {
+          targetTrip.inStrength = Number(timingPayload.inStrength);
+        }
+        if (anyDepartureMarked) {
+          targetTrip.outStrength = tripAtts.filter(a => a.assistantStatus === 'Present').length;
+        } else if (timingPayload.outStrength !== undefined) {
+          targetTrip.outStrength = Number(timingPayload.outStrength);
+        }
+        if (timingPayload.strengthMismatchRemark !== undefined) {
+          targetTrip.strengthMismatchRemark = timingPayload.strengthMismatchRemark.trim();
+        }
+      }
+    }
+    return trip;
   }
 
   public async batchSaveAttendanceObservations(
@@ -13474,10 +13631,32 @@ export class SheetsDatabaseManager {
       value: string;
       reason?: string;
     }>,
-    role?: string
-  ): Promise<TripAttendanceRecord[]> {
+    role?: string,
+    tripTiming?: {
+      tripId: string;
+      notes?: string;
+      statusOverride?: 'Arrived' | 'Departed' | 'Completed';
+      inTime?: string;
+      outTime?: string;
+    }
+  ): Promise<{ records: TripAttendanceRecord[]; trips: DailyTrip[] }> {
     return this.enqueueWrite(async () => {
-      const updatedRecords: TripAttendanceRecord[] = [];
+      const touchedTripIds = new Set<string>();
+      if (tripTiming?.tripId) {
+        const verifiedTrip = this.applyTripTimingInternal(
+          tripTiming.tripId,
+          role || 'Transport Staff',
+          tripTiming.notes,
+          tripTiming.statusOverride,
+          {
+            inTime: tripTiming.inTime,
+            outTime: tripTiming.outTime,
+          }
+        );
+        touchedTripIds.add(verifiedTrip.id);
+      }
+
+      const updatedRecordsMap = new Map<string, TripAttendanceRecord>();
       for (const item of entries) {
         const rec = this.applySingleAttendanceObservationInternal(
           item.recordId,
@@ -13487,11 +13666,33 @@ export class SheetsDatabaseManager {
           item.reason,
           role
         );
-        updatedRecords.push(rec);
+        updatedRecordsMap.set(rec.id, rec);
+        if (rec.tripId) touchedTripIds.add(rec.tripId);
       }
-      await this.internalSyncToGoogleSheets();
-      return updatedRecords;
-    });
+
+      // Re-sync trip strength after attendance entries are applied if tripTiming was supplied
+      if (tripTiming?.tripId) {
+        const trip = this.trips.find(t => t.id === tripTiming.tripId);
+        if (trip) {
+          const tripAtts = this.attendance.filter(a => a.tripId === trip.id);
+          if (tripTiming.inTime !== undefined) trip.inTime = tripTiming.inTime;
+          if (tripTiming.outTime !== undefined) trip.outTime = tripTiming.outTime;
+          if (tripAtts.some(a => a.driverStatus && a.driverStatus !== 'Pending')) {
+            trip.inStrength = tripAtts.filter(a => a.driverStatus === 'Present').length;
+          }
+          if (tripAtts.some(a => a.assistantStatus && a.assistantStatus !== 'Pending')) {
+            trip.outStrength = tripAtts.filter(a => a.assistantStatus === 'Present').length;
+          }
+        }
+      }
+
+      const affectedTrips = this.trips.filter(t => touchedTripIds.has(t.id));
+      await this.internalSyncToGoogleSheets(false, ['Trip_Attendance', 'Daily_Trips']);
+      return {
+        records: Array.from(updatedRecordsMap.values()),
+        trips: affectedTrips,
+      };
+    }, { skipStaleFullHydrate: true });
   }
 
   public async verifyTrip(
@@ -13508,83 +13709,16 @@ export class SheetsDatabaseManager {
     }
   ) {
     return this.enqueueWrite(async () => {
-      let trip = this.trips.find(t => t.id === tripId);
-      if (!trip && tripId.startsWith('dt-') && tripId.length > 14) {
-        const datePart = tripId.slice(-10);
-        const routeIdPart = tripId.slice(3, -11);
-        const route = this.routes.find(r => r.id === routeIdPart || r.code === routeIdPart);
-        if (route) {
-          const veh = this.vehicles.find(v => v.id === route.vehicleId || v.registrationNumber === route.vehicleNumber);
-          const routeStudents = this.getStudentsForRoute(route);
-          trip = {
-            id: `dt-${route.id}-${datePart}`,
-            date: datePart,
-            campus: route.campus,
-            routeId: route.id,
-            routeName: route.code,
-            vehicleId: route.vehicleId,
-            vehicleNumber: route.vehicleNumber,
-            driverName: veh?.assignedDriverName || 'Assigned Driver',
-            helperName: veh?.assignedHelperName,
-            tripNumber: route.tripNumber,
-            shiftName: `Trip ${route.tripNumber} — ${route.name || route.code}`,
-            status: 'Ready',
-            rosterCount: routeStudents.length,
-            presentCount: 0,
-            absentCount: 0,
-            mismatchCount: 0,
-            plannedStartTime: '06:40 AM',
-            plannedEndTime: '07:30 AM',
-          };
-          this.trips.push(trip);
-        }
-      }
-      if (!trip) throw new Error('Trip not found');
-      const nowTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
-      const matchingTrips = this.trips.filter(
-        t =>
-          t.id === trip!.id ||
-          (t.date === trip!.date &&
-            ((trip!.routeId && t.routeId === trip!.routeId) ||
-              (trip!.routeName && t.routeName === trip!.routeName)))
+      const trip = this.applyTripTimingInternal(
+        tripId,
+        verifiedBy,
+        notes,
+        statusOverride,
+        timingPayload
       );
-      const tripAtts = this.attendance.filter(a => a.tripId === trip!.id);
-      const anyArrivalMarked = tripAtts.some(a => a.driverStatus && a.driverStatus !== 'Pending');
-      const anyDepartureMarked = tripAtts.some(a => a.assistantStatus && a.assistantStatus !== 'Pending');
-
-      for (const targetTrip of matchingTrips) {
-        targetTrip.verifiedBy = verifiedBy;
-        targetTrip.verifiedAt = new Date().toISOString();
-        if (statusOverride) targetTrip.status = statusOverride;
-        if (notes !== undefined) targetTrip.notes = notes;
-
-        if (statusOverride === 'Arrived' && !targetTrip.inTime && !timingPayload?.inTime) {
-          targetTrip.inTime = nowTime;
-        }
-        if (statusOverride === 'Departed' && !targetTrip.outTime && !timingPayload?.outTime) {
-          targetTrip.outTime = nowTime;
-        }
-        if (timingPayload) {
-          if (timingPayload.inTime !== undefined) targetTrip.inTime = timingPayload.inTime;
-          if (timingPayload.outTime !== undefined) targetTrip.outTime = timingPayload.outTime;
-          if (anyArrivalMarked) {
-            targetTrip.inStrength = tripAtts.filter(a => a.driverStatus === 'Present').length;
-          } else if (timingPayload.inStrength !== undefined) {
-            targetTrip.inStrength = Number(timingPayload.inStrength);
-          }
-          if (anyDepartureMarked) {
-            targetTrip.outStrength = tripAtts.filter(a => a.assistantStatus === 'Present').length;
-          } else if (timingPayload.outStrength !== undefined) {
-            targetTrip.outStrength = Number(timingPayload.outStrength);
-          }
-          if (timingPayload.strengthMismatchRemark !== undefined) {
-            targetTrip.strengthMismatchRemark = timingPayload.strengthMismatchRemark.trim();
-          }
-        }
-      }
-      await this.internalSyncToGoogleSheets();
+      await this.internalSyncToGoogleSheets(false, ['Daily_Trips']);
       return trip;
-    });
+    }, { skipStaleFullHydrate: true });
   }
 
   public async cancelTrip(tripId: string, reason: string, cancelledBy: string) {
@@ -13593,9 +13727,9 @@ export class SheetsDatabaseManager {
       if (!trip) throw new Error('Trip not found');
       trip.status = 'Cancelled';
       trip.notes = `Cancelled by ${cancelledBy}: ${reason}`;
-      await this.internalSyncToGoogleSheets();
+      await this.internalSyncToGoogleSheets(false, ['Daily_Trips']);
       return trip;
-    });
+    }, { skipStaleFullHydrate: true });
   }
 
   public generateDriverWeeklyPack(routeId: string, shiftName: string, weekStartDate: string, weekEndDate?: string): DriverRegisterWeekPack {
@@ -14684,9 +14818,9 @@ export class SheetsDatabaseManager {
         this.absenteeCalls.unshift(record);
       }
 
-      await this.internalSyncToGoogleSheets();
+      await this.internalSyncToGoogleSheets(false, ['Transport_Members', 'School_Masters']);
       return record;
-    });
+    }, { skipStaleFullHydrate: true });
   }
 
   public async confirmEarlyArrival(payload: {
@@ -14727,9 +14861,9 @@ export class SheetsDatabaseManager {
         }
       }
 
-      await this.internalSyncToGoogleSheets();
+      await this.internalSyncToGoogleSheets(false, ['Transport_Members', 'School_Masters']);
       return { student, callRecord: updatedCall };
-    });
+    }, { skipStaleFullHydrate: true });
   }
 
   // --- Feedback & Complaint Module (Grievances & Feedbacks from Members / Parents) ---
