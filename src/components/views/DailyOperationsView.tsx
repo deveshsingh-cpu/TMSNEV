@@ -406,6 +406,19 @@ export const DailyOperationsView: React.FC<DailyOperationsViewProps> = ({
   const [isSavingAttendanceBatch, setIsSavingAttendanceBatch] = useState<boolean>(false);
   const [boardStatusFilter, setBoardStatusFilter] = useState<'all' | 'pending_only'>('all');
 
+  // Prompt Modal when user tries to Save Attendance while one or more route members are still Pending/Missing
+  const [missingAttendanceModal, setMissingAttendanceModal] = useState<{
+    mode: 'arrival' | 'departure';
+    initialMissingIds: string[];
+    tripTimingOverride?: {
+      tripId: string;
+      notes?: string;
+      statusOverride?: 'Arrived' | 'Departed' | 'Completed';
+      inTime?: string;
+      outTime?: string;
+    };
+  } | null>(null);
+
   // Confirmation + Mandatory Reason Modal when changing an already-saved attendance record
   const [savedRecordChangeModal, setSavedRecordChangeModal] = useState<{
     mode: 'arrival' | 'departure';
@@ -1131,6 +1144,21 @@ export const DailyOperationsView: React.FC<DailyOperationsViewProps> = ({
     setTimeout(() => setStatusFeedback(null), 3500);
   };
 
+  const getMissingAttendanceRecordsForMode = (mode: 'arrival' | 'departure') => {
+    return tripAttendanceList.filter((rec) => {
+      const effStatus =
+        mode === 'arrival'
+          ? getEffectiveArrivalStatus(rec)
+          : getEffectiveDepartureStatus(rec);
+      return (
+        effStatus !== 'Present' &&
+        effStatus !== 'Absent' &&
+        effStatus !== 'Leave' &&
+        effStatus !== 'Holiday'
+      );
+    });
+  };
+
   const executeSaveAttendanceBatch = async (
     modeToSave: 'arrival' | 'departure' = boardMode,
     tripTimingOverride?: {
@@ -1151,6 +1179,17 @@ export const DailyOperationsView: React.FC<DailyOperationsViewProps> = ({
     if (recordsToSave.length === 0) {
       setStatusFeedback('No unsaved attendance changes to save.');
       setTimeout(() => setStatusFeedback(null), 3000);
+      return;
+    }
+
+    // Ensure every member in the route list has attendance marked (P, A, L, or H) before finalization
+    const missingRecords = getMissingAttendanceRecordsForMode(modeToSave);
+    if (missingRecords.length > 0) {
+      setMissingAttendanceModal({
+        mode: modeToSave,
+        initialMissingIds: missingRecords.map((r) => r.id),
+        tripTimingOverride,
+      });
       return;
     }
 
@@ -1272,6 +1311,16 @@ export const DailyOperationsView: React.FC<DailyOperationsViewProps> = ({
   const handleSaveAttendanceClick = async () => {
     if (unsavedDraftEntriesForCurrentBoard.length === 0) return;
 
+    // Check if any member in the route list is still missing attendance before finalization
+    const missingRecords = getMissingAttendanceRecordsForMode(boardMode);
+    if (missingRecords.length > 0) {
+      setMissingAttendanceModal({
+        mode: boardMode,
+        initialMissingIds: missingRecords.map((r) => r.id),
+      });
+      return;
+    }
+
     // Arrival and departure time is NOT applicable when saving Holiday records
     const allUnsavedAreHoliday = unsavedDraftEntriesForCurrentBoard.every(
       (rec) => draftAttendance[getDraftKey(rec.id, boardMode)]?.status === 'Holiday'
@@ -1297,6 +1346,45 @@ export const DailyOperationsView: React.FC<DailyOperationsViewProps> = ({
     }
 
     await executeSaveAttendanceBatch(boardMode);
+  };
+
+  const handleFinalizeFromMissingModal = async () => {
+    if (!missingAttendanceModal) return;
+    const modalMode = missingAttendanceModal.mode;
+    const remainingMissing = getMissingAttendanceRecordsForMode(modalMode);
+    if (remainingMissing.length > 0) return;
+
+    const timingOverride = missingAttendanceModal.tripTimingOverride;
+    setMissingAttendanceModal(null);
+
+    const allUnsavedAreHoliday = tripAttendanceList.every((rec) => {
+      const eff =
+        modalMode === 'arrival'
+          ? getEffectiveArrivalStatus(rec)
+          : getEffectiveDepartureStatus(rec);
+      return eff === 'Holiday';
+    });
+
+    if (!timingOverride && !allUnsavedAreHoliday && !isRouteMarkedHoliday) {
+      if (modalMode === 'arrival' && !isArrivalTimeMarked) {
+        setTripInTime((prev) => prev || getCurrentSystemTimeHHMM());
+        setTimeRequiredPrompt({
+          mode: 'arrival',
+          pendingAction: { type: 'save_batch' },
+        });
+        return;
+      }
+      if (modalMode === 'departure' && !isDepartureTimeMarked) {
+        setTripOutTime((prev) => prev || getCurrentSystemTimeHHMM());
+        setTimeRequiredPrompt({
+          mode: 'departure',
+          pendingAction: { type: 'save_batch' },
+        });
+        return;
+      }
+    }
+
+    await executeSaveAttendanceBatch(modalMode, timingOverride);
   };
 
   const checkRequiresEarlyArrivalConfirmation = (
@@ -1613,6 +1701,16 @@ export const DailyOperationsView: React.FC<DailyOperationsViewProps> = ({
 
     // If pending action was save_batch, combine trip timing + batch save into ONE fast atomic request
     if (pending?.type === 'save_batch') {
+      const missingRecords = getMissingAttendanceRecordsForMode(promptMode);
+      if (missingRecords.length > 0) {
+        // Persist timing in background so it is never lost if user returns to the board
+        void handleMarkTripArrivalOrDeparture(mode);
+        setMissingAttendanceModal({
+          mode: promptMode,
+          initialMissingIds: missingRecords.map((r) => r.id),
+        });
+        return;
+      }
       const tripTimingPayload = {
         tripId: currentTrip.id,
         statusOverride: mode as 'Arrived' | 'Departed',
@@ -2911,7 +3009,7 @@ export const DailyOperationsView: React.FC<DailyOperationsViewProps> = ({
     <div className="space-y-5 relative">
       {/* Global Centered Circular Progress Graphic While Saving Attendance */}
       {(isSavingAttendanceBatch || isMarkingRoutesHoliday) && (
-        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
+        <div className="fixed inset-0 z-[70] bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl px-7 py-6 flex flex-col items-center gap-3.5 text-center max-w-xs w-full">
             <div className="w-14 h-14 rounded-full bg-indigo-50 border border-indigo-200 flex items-center justify-center">
               <Loader2 className="w-8 h-8 text-indigo-600 animate-spin" />
@@ -4000,9 +4098,229 @@ export const DailyOperationsView: React.FC<DailyOperationsViewProps> = ({
             </div>
           )}
 
+          {/* Missing Member Attendance Validation Modal before Finalization */}
+          {missingAttendanceModal && (() => {
+            const modalMode = missingAttendanceModal.mode;
+            const remainingMissing = getMissingAttendanceRecordsForMode(modalMode);
+            const remainingSet = new Set(remainingMissing.map((r) => r.id));
+            const initialSet = new Set(missingAttendanceModal.initialMissingIds);
+            const displayRecords = tripAttendanceList.filter(
+              (r) => initialSet.has(r.id) || remainingSet.has(r.id)
+            );
+            const missingNamesPreview = remainingMissing
+              .slice(0, 4)
+              .map((r) => r.studentName)
+              .join(', ');
+            const extraCount = remainingMissing.length > 4 ? remainingMissing.length - 4 : 0;
+            const routeLabel = selectedRouteObj?.code || currentTrip?.routeName || 'Selected Route';
+
+            return (
+              <div className="fixed inset-0 bg-slate-950/65 backdrop-blur-xs flex items-center justify-center z-50 p-4">
+                <div className="bg-white rounded-2xl border border-rose-300 shadow-2xl max-w-2xl w-full max-h-[90vh] flex flex-col overflow-hidden">
+                  <div
+                    className={`px-5 py-4 flex items-center justify-between shrink-0 ${
+                      remainingMissing.length > 0
+                        ? 'bg-rose-600 text-white'
+                        : 'bg-emerald-600 text-white'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2.5">
+                      {remainingMissing.length > 0 ? (
+                        <AlertTriangle className="w-5 h-5 shrink-0" />
+                      ) : (
+                        <CheckCircle className="w-5 h-5 shrink-0" />
+                      )}
+                      <div>
+                        <h3 className="text-sm font-black uppercase tracking-wide">
+                          {remainingMissing.length > 0
+                            ? `Missing Member Attendance (${remainingMissing.length} Pending)`
+                            : 'All Missing Attendance Marked'}
+                        </h3>
+                        <p className="text-[11px] opacity-90">
+                          {routeLabel} •{' '}
+                          {modalMode === 'arrival' ? 'Morning Arrival' : 'Afternoon Departure'} (
+                          {selectedDate})
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setMissingAttendanceModal(null)}
+                      className="text-white/90 hover:text-white p-1 cursor-pointer"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+
+                  <div className="p-4 border-b border-slate-200 bg-slate-50 shrink-0 space-y-2 text-xs">
+                    {remainingMissing.length > 0 ? (
+                      <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-950 space-y-1">
+                        <div className="font-bold">
+                          Attendance missing for: {missingNamesPreview}
+                          {extraCount > 0 ? ` and ${extraCount} more` : ''}.
+                        </div>
+                        <p className="text-[11px] text-rose-800">
+                          Please mark each missing member below as <strong>Present (P)</strong>,{' '}
+                          <strong>Absent (A)</strong>, or <strong>Leave (L)</strong> before saving
+                          and finalizing attendance.
+                        </p>
+                        {modalMode === 'departure' && (
+                          <p className="text-[11px] font-semibold text-amber-900">
+                            Note: Selecting a Departure status that differs from Morning Arrival will
+                            require a mismatch reason / remark.
+                          </p>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-950 font-semibold">
+                        ✓ All missing member(s) have been marked. Click{' '}
+                        <strong>Save &amp; Finalize Attendance</strong> below to save all records.
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="overflow-y-auto divide-y divide-slate-100 flex-1">
+                    {displayRecords.map((rec) => {
+                      const effStatus =
+                        modalMode === 'arrival'
+                          ? getEffectiveArrivalStatus(rec)
+                          : getEffectiveDepartureStatus(rec);
+                      const arrStatus = getEffectiveArrivalStatus(rec);
+                      const draftEntry = draftAttendance[getDraftKey(rec.id, modalMode)];
+                      const remarkText = draftEntry?.reason || '';
+
+                      return (
+                        <div
+                          key={rec.id}
+                          className={`p-3.5 sm:px-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                            effStatus === 'Pending' ? 'bg-rose-50/40' : 'bg-emerald-50/20'
+                          }`}
+                        >
+                          <div className="space-y-1 min-w-0">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className="font-bold text-xs text-slate-900">
+                                {rec.studentName}
+                              </span>
+                              <span className="text-[11px] font-mono text-slate-500">
+                                ({rec.admissionNo})
+                              </span>
+                              {effStatus === 'Pending' ? (
+                                <span className="px-2 py-0.5 rounded text-[10px] font-extrabold uppercase bg-rose-100 text-rose-800 border border-rose-200">
+                                  Missing / Pending
+                                </span>
+                              ) : (
+                                <span
+                                  className={`px-2 py-0.5 rounded text-[10px] font-extrabold uppercase border ${
+                                    effStatus === 'Present'
+                                      ? 'bg-emerald-100 text-emerald-800 border-emerald-200'
+                                      : effStatus === 'Absent'
+                                      ? 'bg-rose-100 text-rose-800 border-rose-200'
+                                      : 'bg-amber-100 text-amber-900 border-amber-200'
+                                  }`}
+                                >
+                                  Marked: {effStatus}
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[11px] text-slate-600 flex items-center gap-2 flex-wrap">
+                              <span>{rec.classSection}</span>
+                              <span>•</span>
+                              <span>{rec.stopName}</span>
+                              {modalMode === 'departure' && (
+                                <>
+                                  <span>•</span>
+                                  <span className="font-semibold text-slate-800">
+                                    Arrival: {arrStatus === 'Pending' ? 'Not Marked' : arrStatus}
+                                  </span>
+                                </>
+                              )}
+                            </div>
+                            {remarkText && (
+                              <div className="inline-block text-[10px] font-semibold text-amber-900 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded">
+                                Remark: {remarkText}
+                              </div>
+                            )}
+                          </div>
+
+                          <div className="inline-flex items-center gap-1.5 shrink-0">
+                            {(['Present', 'Absent', 'Leave'] as const).map((stVal) => {
+                              const isSelected = effStatus === stVal;
+                              const activeStyle =
+                                stVal === 'Present'
+                                  ? 'bg-emerald-600 text-white border-emerald-600 shadow-2xs'
+                                  : stVal === 'Absent'
+                                  ? 'bg-rose-600 text-white border-rose-600 shadow-2xs'
+                                  : 'bg-amber-500 text-slate-950 border-amber-500 shadow-2xs';
+                              const idleStyle =
+                                stVal === 'Present'
+                                  ? 'bg-white hover:bg-emerald-50 text-slate-700 border-slate-300'
+                                  : stVal === 'Absent'
+                                  ? 'bg-white hover:bg-rose-50 text-slate-700 border-slate-300'
+                                  : 'bg-white hover:bg-amber-50 text-slate-700 border-slate-300';
+
+                              return (
+                                <button
+                                  key={stVal}
+                                  type="button"
+                                  onClick={() => {
+                                    touchMovedRef.current = false;
+                                    handleAttendanceButtonClick(rec, modalMode, stVal);
+                                  }}
+                                  className={`px-3 py-1.5 rounded-lg border text-xs font-bold transition-colors cursor-pointer ${
+                                    isSelected ? activeStyle : idleStyle
+                                  }`}
+                                >
+                                  {stVal[0]} ({stVal})
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2 shrink-0">
+                    <div className="text-xs font-semibold text-slate-600">
+                      {remainingMissing.length > 0
+                        ? `${remainingMissing.length} missing member(s) left to mark`
+                        : 'Ready to finalize attendance'}
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setMissingAttendanceModal(null)}
+                        className="px-4 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-100 text-slate-800 font-bold text-xs cursor-pointer"
+                      >
+                        Back to List
+                      </button>
+                      <button
+                        type="button"
+                        disabled={remainingMissing.length > 0 || isSavingAttendanceBatch}
+                        onClick={handleFinalizeFromMissingModal}
+                        className={`px-5 py-2 rounded-xl font-bold text-xs flex items-center gap-1.5 transition-all ${
+                          remainingMissing.length === 0 && !isSavingAttendanceBatch
+                            ? 'bg-emerald-600 hover:bg-emerald-500 text-white shadow-sm cursor-pointer'
+                            : 'bg-slate-200 text-slate-400 cursor-not-allowed'
+                        }`}
+                      >
+                        <Check className="w-4 h-4" />
+                        <span>
+                          {remainingMissing.length > 0
+                            ? `Mark ${remainingMissing.length} Missing to Save`
+                            : 'Save & Finalize Attendance'}
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
+
           {/* Confirmation + Mandatory Reason Modal when changing an already-saved attendance record */}
           {savedRecordChangeModal && (
-            <div className="fixed inset-0 bg-slate-950/65 backdrop-blur-xs flex items-center justify-center z-50 p-4">
+            <div className="fixed inset-0 bg-slate-950/65 backdrop-blur-xs flex items-center justify-center z-[60] p-4">
               <div className="bg-white rounded-2xl border border-amber-300 shadow-2xl max-w-md w-full overflow-hidden">
                 <div className="bg-amber-500 text-slate-950 px-5 py-4 flex items-center justify-between">
                   <div className="flex items-center gap-2">
@@ -4135,7 +4453,7 @@ export const DailyOperationsView: React.FC<DailyOperationsViewProps> = ({
 
           {/* Mismatch Reason / Remark Popup Modal (When Departure Attendance != Arrival Attendance) */}
           {mismatchPopup && (
-            <div className="fixed inset-0 bg-slate-950/65 backdrop-blur-xs flex items-center justify-center z-50 p-4">
+            <div className="fixed inset-0 bg-slate-950/65 backdrop-blur-xs flex items-center justify-center z-[60] p-4">
               <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl max-w-md w-full p-6 space-y-4">
                 <div className="flex items-center justify-between border-b border-slate-100 pb-3">
                   <div>
@@ -4244,7 +4562,7 @@ export const DailyOperationsView: React.FC<DailyOperationsViewProps> = ({
 
           {/* Prompt Modal when trying to mark Arrival/Departure Attendance before marking Arrival/Departure Time */}
           {timeRequiredPrompt && (
-            <div className="fixed inset-0 bg-slate-950/65 backdrop-blur-xs flex items-center justify-center z-50 p-4">
+            <div className="fixed inset-0 bg-slate-950/65 backdrop-blur-xs flex items-center justify-center z-[60] p-4">
               <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl max-w-md w-full p-6 space-y-4">
                 <div className="flex items-center justify-between border-b border-slate-100 pb-3">
                   <div>
@@ -5988,7 +6306,7 @@ export const DailyOperationsView: React.FC<DailyOperationsViewProps> = ({
       {/* MODAL: EARLY ARRIVAL CONFIRMATION DURING ATTENDANCE MARKING           */}
       {/* ===================================================================== */}
       {earlyArrivalModal && (
-        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
+        <div className="fixed inset-0 z-[60] bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="bg-white rounded-2xl border border-amber-300 shadow-2xl max-w-md w-full overflow-hidden">
             <div className="bg-amber-500 text-slate-950 px-5 py-3.5 flex items-center justify-between">
               <div className="flex items-center gap-2">
