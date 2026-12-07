@@ -1840,6 +1840,69 @@ export function App() {
     await loadAllData();
   };
 
+  const applyContraVoucherResponse = async (res: { voucher: JournalVoucher; accounts?: AccountHead[] }) => {
+    if (res?.voucher) {
+      setVouchers((prev) => [res.voucher, ...prev.filter((v) => v.id !== res.voucher.id)]);
+      if (Array.isArray(res.accounts)) {
+        setAccounts(res.accounts);
+      }
+      patchCachedBootstrap((boot) => {
+        const prevV = Array.isArray(boot.vouchers) ? [...boot.vouchers] : [];
+        boot.vouchers = [res.voucher, ...prevV.filter((v: JournalVoucher) => v.id !== res.voucher.id)];
+        if (Array.isArray(res.accounts)) {
+          boot.accounts = res.accounts;
+        }
+        return boot;
+      });
+    }
+    await loadAllData();
+    return res;
+  };
+
+  const handleDepositCashToBank = async (data: {
+    campus: 'Sr' | 'Jr';
+    date?: string;
+    amount: number;
+    bankAccountName?: string;
+    referenceNo?: string;
+    narration?: string;
+    depositedBy?: string;
+  }) => {
+    const res = await api.recordCashBankDeposit({
+      ...data,
+      role: activeRole,
+    });
+    return applyContraVoucherResponse(res);
+  };
+
+  const handleWithdrawBankToCash = async (data: {
+    campus: 'Sr' | 'Jr';
+    date?: string;
+    amount: number;
+    bankAccountName?: string;
+    referenceNo?: string;
+    narration?: string;
+    depositedBy?: string;
+  }) => {
+    const res = await api.recordBankCashWithdrawal({
+      ...data,
+      role: activeRole,
+    });
+    return applyContraVoucherResponse(res);
+  };
+
+  const handleDeleteVoucher = async (id: string) => {
+    await api.deleteVoucher(id);
+    setVouchers((prev) => prev.filter((v) => v.id !== id));
+    patchCachedBootstrap((boot) => {
+      if (Array.isArray(boot.vouchers)) {
+        boot.vouchers = boot.vouchers.filter((v: JournalVoucher) => v.id !== id);
+      }
+      return boot;
+    });
+    await loadAllData();
+  };
+
   // Computed counts for sidebar & dashboard
   const suspendedCount = students.filter(
     (s) =>
@@ -2230,6 +2293,8 @@ export function App() {
                   absenteeCalls={absenteeCalls}
                   complaints={complaints}
                   feeReceipts={receipts}
+                  incomes={otherIncomes}
+                  vouchers={vouchers}
                   expenses={expenses}
                   maintenance={maintenance}
                   feeFollowUps={feeFollowUps}
@@ -2595,6 +2660,9 @@ export function App() {
                   onUpdateExpense={isPrincipal ? undefined : handleUpdateExpense}
                   onDeleteExpense={isPrincipal ? undefined : handleDeleteExpense}
                   onCreateVoucher={handleCreateVoucher}
+                  onDepositCashToBank={isPrincipal ? undefined : handleDepositCashToBank}
+                  onWithdrawFromBank={isPrincipal ? undefined : handleWithdrawBankToCash}
+                  onDeleteVoucher={isAdmin ? handleDeleteVoucher : undefined}
                 />
               )}
 
@@ -2610,6 +2678,7 @@ export function App() {
                   receipts={receipts}
                   expenses={expenses}
                   incomes={otherIncomes}
+                  vouchers={vouchers}
                   employees={employees}
                   staffPayrolls={staffPayrolls}
                   staffAdvances={staffAdvances}

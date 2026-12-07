@@ -1114,11 +1114,47 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(data),
     });
-    if (!res.ok) {
-      const err = await res.json();
-      throw new Error(err.error || 'Failed to post voucher');
-    }
-    return res.json();
+    return parseApiJson(res, 'Failed to post voucher');
+  },
+  recordCashBankDeposit: async (payload: {
+    campus: 'Sr' | 'Jr';
+    date?: string;
+    amount: number;
+    bankAccountName?: string;
+    referenceNo?: string;
+    narration?: string;
+    depositedBy?: string;
+    role?: string;
+  }): Promise<{ voucher: JournalVoucher; accounts: AccountHead[] }> => {
+    const res = await fetch('/api/accounts/bank-deposit', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    return parseApiJson(res, 'Failed to deposit cash to bank');
+  },
+  recordBankCashWithdrawal: async (payload: {
+    campus: 'Sr' | 'Jr';
+    date?: string;
+    amount: number;
+    bankAccountName?: string;
+    referenceNo?: string;
+    narration?: string;
+    depositedBy?: string;
+    role?: string;
+  }): Promise<{ voucher: JournalVoucher; accounts: AccountHead[] }> => {
+    const res = await fetch('/api/accounts/bank-withdrawal', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    return parseApiJson(res, 'Failed to withdraw cash from bank');
+  },
+  deleteVoucher: async (id: string): Promise<{ success: boolean; accounts: AccountHead[] }> => {
+    const res = await fetch(`/api/vouchers/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+    return parseApiJson(res, 'Failed to delete voucher');
   },
 
   // Fees & Receipts

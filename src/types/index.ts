@@ -918,7 +918,16 @@ export interface JournalVoucher {
   voucherNo: string;
   date: string;
   campus?: CampusId;
-  voucherType: 'Fee Accrual' | 'Receipt' | 'Advance' | 'Settlement' | 'Expense' | 'Payroll' | 'Payment' | 'Journal';
+  voucherType:
+    | 'Fee Accrual'
+    | 'Receipt'
+    | 'Advance'
+    | 'Settlement'
+    | 'Expense'
+    | 'Payroll'
+    | 'Payment'
+    | 'Journal'
+    | 'Contra';
   narration: string;
   status: 'Draft' | 'Posted' | 'Reversed';
   totalDebit: number;
@@ -927,6 +936,9 @@ export interface JournalVoucher {
   approvedBy?: string;
   partyName?: string;
   costCenter?: string;
+  bankAccountName?: string;
+  referenceNo?: string;
+  depositedBy?: string;
   lines: {
     accountId: string;
     accountCode: string;

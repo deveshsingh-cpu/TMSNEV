@@ -489,7 +489,97 @@ export function matchesCampusFilter(
 }
 
 /**
- * Computes financial summary (Cash, Online/UPI/Bank, Fee Collected, Other Income, Expenses, Net Balance)
+ * Extracts Cash vs Bank/Online contra transfer deltas from a JournalVoucher.
+ * Positive bankDelta & negative cashDelta -> Cash Deposited into Bank.
+ * Positive cashDelta & negative bankDelta -> Cash Withdrawn from Bank.
+ */
+export function getVoucherCashBankContraEffect(voucher?: Partial<JournalVoucher> | null): {
+  isContra: boolean;
+  cashDelta: number;
+  bankDelta: number;
+  cashDepositedToBank: number;
+  cashWithdrawnFromBank: number;
+} {
+  if (!voucher || voucher.status === 'Reversed') {
+    return {
+      isContra: false,
+      cashDelta: 0,
+      bankDelta: 0,
+      cashDepositedToBank: 0,
+      cashWithdrawnFromBank: 0,
+    };
+  }
+  const lines = Array.isArray(voucher.lines) ? voucher.lines : [];
+  if (lines.length === 0) {
+    return {
+      isContra: false,
+      cashDelta: 0,
+      bankDelta: 0,
+      cashDepositedToBank: 0,
+      cashWithdrawnFromBank: 0,
+    };
+  }
+  const vNo = String(voucher.voucherNo || '');
+  if (vNo.startsWith('JV-EXP-') || vNo.startsWith('JV-INC-')) {
+    return {
+      isContra: false,
+      cashDelta: 0,
+      bankDelta: 0,
+      cashDepositedToBank: 0,
+      cashWithdrawnFromBank: 0,
+    };
+  }
+
+  let cashDelta = 0;
+  let bankDelta = 0;
+  let hasNonCashBankLine = false;
+
+  for (const line of lines) {
+    const accId = String(line.accountId || '').trim();
+    const accCode = String(line.accountCode || '').trim();
+    const delta = (Number(line.debit) || 0) - (Number(line.credit) || 0);
+    if (accId === 'acc-101' || accId === 'acc-1010' || accCode === '1010') {
+      cashDelta += delta;
+    } else if (accId === 'acc-102' || accId === 'acc-1020' || accCode === '1020') {
+      bankDelta += delta;
+    } else if ((Number(line.debit) || 0) > 0 || (Number(line.credit) || 0) > 0) {
+      hasNonCashBankLine = true;
+    }
+  }
+
+  const isExplicitContra = voucher.voucherType === 'Contra';
+  const isPureCashBankTransfer =
+    !hasNonCashBankLine &&
+    cashDelta !== 0 &&
+    bankDelta !== 0 &&
+    Math.abs(cashDelta + bankDelta) < 0.01;
+
+  if (!isExplicitContra && !isPureCashBankTransfer) {
+    return {
+      isContra: false,
+      cashDelta: 0,
+      bankDelta: 0,
+      cashDepositedToBank: 0,
+      cashWithdrawnFromBank: 0,
+    };
+  }
+
+  const cashDepositedToBank =
+    cashDelta < 0 && bankDelta > 0 ? Math.min(Math.abs(cashDelta), bankDelta) : 0;
+  const cashWithdrawnFromBank =
+    cashDelta > 0 && bankDelta < 0 ? Math.min(cashDelta, Math.abs(bankDelta)) : 0;
+
+  return {
+    isContra: true,
+    cashDelta,
+    bankDelta,
+    cashDepositedToBank,
+    cashWithdrawnFromBank,
+  };
+}
+
+/**
+ * Computes financial summary (Cash, Online/UPI/Bank, Fee Collected, Other Income, Expenses, Contra Deposits, Net Balance)
  * for a specific campus filter ('all', 'Sr', 'Jr').
  */
 export interface CampusFinancialSummary {
@@ -508,6 +598,8 @@ export interface CampusFinancialSummary {
   expenseCash: number;
   expenseOnline: number;
   expenseTotal: number;
+  cashDepositedToBank: number;
+  cashWithdrawnFromBank: number;
   netCashBalance: number;
   netOnlineBalance: number;
   netTotalBalance: number;
@@ -525,6 +617,7 @@ export interface CampusFinancialParams {
   receipts?: FeeReceipt[];
   incomes?: IncomeRecord[];
   expenses?: ExpenseRecord[];
+  vouchers?: JournalVoucher[];
 }
 
 export function calculateCampusFinancials(
@@ -546,6 +639,7 @@ export function calculateCampusFinancials(
   const receipts = Array.isArray(rawParams.receipts) ? rawParams.receipts : [];
   const incomes = Array.isArray(rawParams.incomes) ? rawParams.incomes : [];
   const expenses = Array.isArray(rawParams.expenses) ? rawParams.expenses : [];
+  const vouchers = Array.isArray(rawParams.vouchers) ? rawParams.vouchers : [];
 
   const scopedStudents = students.filter(
     (s) => s && matchesCampusFilter(getStudentCampus(s, routes), resolvedFilter)
@@ -565,6 +659,10 @@ export function calculateCampusFinancials(
       exp.approvalStatus !== 'Rejected' &&
       exp.approvalStatus !== 'Pending Approval' &&
       matchesCampusFilter(getExpenseCampus(exp, vehicles, routes, students), resolvedFilter)
+  );
+
+  const scopedVouchers = vouchers.filter(
+    (v) => v && matchesCampusFilter(getVoucherCampus(v, students, vehicles, routes), resolvedFilter)
   );
 
   const isCashMode = (mode?: string) => (mode || '').toLowerCase() === 'cash';
@@ -604,9 +702,23 @@ export function calculateCampusFinancials(
 
   const expenseTotal = expenseCash + expenseOnline;
 
-  const netCashBalance = totalInflowCash - expenseCash;
-  const netOnlineBalance = totalInflowOnline - expenseOnline;
-  const netTotalBalance = totalInflow - expenseTotal;
+  let contraCashDelta = 0;
+  let contraBankDelta = 0;
+  let cashDepositedToBank = 0;
+  let cashWithdrawnFromBank = 0;
+  for (const v of scopedVouchers) {
+    const eff = getVoucherCashBankContraEffect(v);
+    if (eff.isContra) {
+      contraCashDelta += eff.cashDelta;
+      contraBankDelta += eff.bankDelta;
+      cashDepositedToBank += eff.cashDepositedToBank;
+      cashWithdrawnFromBank += eff.cashWithdrawnFromBank;
+    }
+  }
+
+  const netCashBalance = totalInflowCash - expenseCash + contraCashDelta;
+  const netOnlineBalance = totalInflowOnline - expenseOnline + contraBankDelta;
+  const netTotalBalance = netCashBalance + netOnlineBalance;
 
   // Calculate total outstanding dues for scoped students without double-counting previousDues
   // Every student's balanceDue is authoritatively synced from their unpaid invoices (both Previous Dues and monthly fee invoices)
@@ -648,6 +760,8 @@ export function calculateCampusFinancials(
     expenseCash,
     expenseOnline,
     expenseTotal,
+    cashDepositedToBank,
+    cashWithdrawnFromBank,
     netCashBalance,
     netOnlineBalance,
     netTotalBalance,

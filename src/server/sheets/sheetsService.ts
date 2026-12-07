@@ -1525,7 +1525,9 @@ export class SheetsDatabaseManager {
         const remote = this.parseRowsFromSheet<JournalVoucher>(tabMap.get('Journal_Vouchers'), true);
         this.vouchers = keepRecentLocalLedgers
           ? this.unionPermanentRecords(this.vouchers, remote, v => v.voucherNo)
-          : remote;
+          : remote.filter(
+              v => !this.explicitlyDeletedIds.has(v.id) && !this.explicitlyDeletedIds.has(v.voucherNo)
+            );
       }
 
       const users = this.parseSystemUsersFromSheet(tabMap.get('System_Users'));
@@ -1537,6 +1539,7 @@ export class SheetsDatabaseManager {
           this.lastConnectedState = true;
           const seededNew = this.ensureSeededRouteMembers();
           this.rebuildScheduledServices();
+          this.recalculateAllLedgerBalances();
           this.saveLocalSnapshot();
           this.lastHydratedAt = Date.now();
           this.lastError = null;
@@ -12339,36 +12342,198 @@ export class SheetsDatabaseManager {
 
   public async postJournalVoucher(v: Omit<JournalVoucher, 'id' | 'voucherNo' | 'status'> & { id?: string; voucherNo?: string }): Promise<JournalVoucher> {
     return this.enqueueWrite(async () => {
-      const totalDebit = v.lines.reduce((sum, l) => sum + Number(l.debit || 0), 0);
-      const totalCredit = v.lines.reduce((sum, l) => sum + Number(l.credit || 0), 0);
+      const lines = Array.isArray(v.lines) ? v.lines : [];
+      if (lines.length < 2) {
+        throw new Error('Journal voucher must have at least two balanced lines.');
+      }
+      const totalDebit = lines.reduce((sum, l) => sum + Number(l.debit || 0), 0);
+      const totalCredit = lines.reduce((sum, l) => sum + Number(l.credit || 0), 0);
 
-      if (Math.abs(totalDebit - totalCredit) > 0.01) {
+      if (totalDebit <= 0 || Math.abs(totalDebit - totalCredit) > 0.01) {
         throw new Error(`Unbalanced Voucher! Total Debit (₹${totalDebit.toFixed(2)}) must equal Total Credit (₹${totalCredit.toFixed(2)}).`);
       }
 
       const voucher: JournalVoucher = {
         ...v,
-        id: v.id || `vch-${Date.now()}`,
+        lines,
+        id: v.id || `vch-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
         voucherNo: v.voucherNo || `JV-${Date.now().toString().slice(-6)}`,
         status: 'Posted',
         totalDebit,
         totalCredit,
       };
 
-      for (const line of voucher.lines) {
-        const acc = this.accounts.find(a => a.id === line.accountId);
-        if (acc) {
-          if (acc.accountClass === 'Asset' || acc.accountClass === 'Expense') {
-            acc.balance += (line.debit - line.credit);
-          } else {
-            acc.balance += (line.credit - line.debit);
-          }
-        }
+      this.vouchers.unshift(voucher);
+      this.recalculateAllLedgerBalances();
+      await this.internalSyncToGoogleSheets(false, ['Journal_Vouchers', 'Chart_Of_Accounts']);
+      return voucher;
+    });
+  }
+
+  private async recordCashBankContraTransfer(
+    direction: 'deposit' | 'withdrawal',
+    data: {
+      campus?: 'Sr' | 'Jr' | string;
+      date?: string;
+      amount: number;
+      bankAccountName?: string;
+      referenceNo?: string;
+      narration?: string;
+      depositedBy?: string;
+      role?: string;
+    }
+  ): Promise<{ voucher: JournalVoucher; accounts: AccountHead[] }> {
+    return this.enqueueWrite(async () => {
+      const actionLabel = direction === 'withdrawal' ? 'bank withdrawals' : 'bank deposits';
+      if (data.role === 'Principal') {
+        throw new Error(`Principal role is view-only and cannot record ${actionLabel}.`);
+      }
+      const amt = Math.round((Number(data.amount) || 0) * 100) / 100;
+      if (!Number.isFinite(amt) || amt <= 0) {
+        throw new Error(
+          direction === 'withdrawal'
+            ? 'Withdrawal amount must be greater than ₹0.'
+            : 'Deposit amount must be greater than ₹0.'
+        );
       }
 
+      const todayStr = new Date().toISOString().split('T')[0];
+      const requestedDate = String(data.date || '').trim();
+      const isIsoDate = /^\d{4}-\d{2}-\d{2}$/.test(requestedDate);
+      const transferDate = data.role === 'Admin' && isIsoDate ? requestedDate : todayStr;
+      const campus: 'Sr' | 'Jr' =
+        String(data.campus || '').trim().toLowerCase().startsWith('jr') ? 'Jr' : 'Sr';
+
+      const cashAcc = this.accounts.find(a => a.id === 'acc-101' || a.code === '1010') || {
+        id: 'acc-101',
+        code: '1010',
+        name: 'Cash in Hand (Transport Counter)',
+      };
+      const bankAcc = this.accounts.find(a => a.id === 'acc-102' || a.code === '1020') || {
+        id: 'acc-102',
+        code: '1020',
+        name: 'State Bank of India - School Transport A/C',
+      };
+
+      const bankAccountName = String(data.bankAccountName || '').trim() || bankAcc.name;
+      const referenceNo = String(data.referenceNo || '').trim();
+      const handledBy = String(data.depositedBy || data.role || 'Coordinator').trim();
+      const customNote = String(data.narration || '').trim();
+
+      const dateToken = transferDate.replace(/-/g, '');
+      const existingSeq = this.vouchers.filter(v => String(v.voucherNo || '').startsWith(`CNTR-${dateToken}`)).length;
+      const voucherNo = `CNTR-${dateToken}-${String(existingSeq + 1).padStart(3, '0')}-${Math.floor(10 + Math.random() * 90)}`;
+
+      const defaultNarration =
+        direction === 'withdrawal'
+          ? `Cash Withdrawn from ${bankAccountName} (${campus} Campus)${referenceNo ? ` • Cheque/Ref: ${referenceNo}` : ''}`
+          : `Cash Deposited into ${bankAccountName} (${campus} Campus)${referenceNo ? ` • Slip/Ref: ${referenceNo}` : ''}`;
+
+      const lines =
+        direction === 'withdrawal'
+          ? [
+              {
+                accountId: cashAcc.id,
+                accountCode: cashAcc.code,
+                accountName: cashAcc.name,
+                debit: amt,
+                credit: 0,
+                partyName: `${campus} Campus Cash Counter`,
+              },
+              {
+                accountId: bankAcc.id,
+                accountCode: bankAcc.code,
+                accountName: bankAcc.name,
+                debit: 0,
+                credit: amt,
+                partyName: bankAccountName,
+              },
+            ]
+          : [
+              {
+                accountId: bankAcc.id,
+                accountCode: bankAcc.code,
+                accountName: bankAcc.name,
+                debit: amt,
+                credit: 0,
+                partyName: bankAccountName,
+              },
+              {
+                accountId: cashAcc.id,
+                accountCode: cashAcc.code,
+                accountName: cashAcc.name,
+                debit: 0,
+                credit: amt,
+                partyName: `${campus} Campus Cash Counter`,
+              },
+            ];
+
+      const voucher: JournalVoucher = {
+        id: `vch-cntr-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+        voucherNo,
+        date: transferDate,
+        campus,
+        voucherType: 'Contra',
+        narration: customNote || defaultNarration,
+        status: 'Posted',
+        totalDebit: amt,
+        totalCredit: amt,
+        createdBy: handledBy,
+        partyName: bankAccountName,
+        bankAccountName,
+        referenceNo: referenceNo || undefined,
+        depositedBy: handledBy,
+        lines,
+      };
+
       this.vouchers.unshift(voucher);
-      await this.internalSyncToGoogleSheets();
-      return voucher;
+      this.recalculateAllLedgerBalances();
+      await this.internalSyncToGoogleSheets(false, ['Journal_Vouchers', 'Chart_Of_Accounts']);
+      return { voucher, accounts: this.accounts };
+    });
+  }
+
+  public async recordCashToBankDeposit(data: {
+    campus?: 'Sr' | 'Jr' | string;
+    date?: string;
+    amount: number;
+    bankAccountName?: string;
+    referenceNo?: string;
+    narration?: string;
+    depositedBy?: string;
+    role?: string;
+  }): Promise<{ voucher: JournalVoucher; accounts: AccountHead[] }> {
+    return this.recordCashBankContraTransfer('deposit', data);
+  }
+
+  public async recordBankToCashWithdrawal(data: {
+    campus?: 'Sr' | 'Jr' | string;
+    date?: string;
+    amount: number;
+    bankAccountName?: string;
+    referenceNo?: string;
+    narration?: string;
+    depositedBy?: string;
+    role?: string;
+  }): Promise<{ voucher: JournalVoucher; accounts: AccountHead[] }> {
+    return this.recordCashBankContraTransfer('withdrawal', data);
+  }
+
+  public async deleteVoucher(id: string): Promise<{ success: boolean; accounts: AccountHead[] }> {
+    return this.enqueueWrite(async () => {
+      const target = this.vouchers.find(v => v.id === id || v.voucherNo === id);
+      if (!target) {
+        throw new Error('Voucher not found.');
+      }
+      if (String(target.voucherNo || '').startsWith('JV-EXP-')) {
+        throw new Error('Linked expense vouchers must be deleted from the Expenses ledger.');
+      }
+      if (target.id) this.explicitlyDeletedIds.add(String(target.id).trim());
+      if (target.voucherNo) this.explicitlyDeletedIds.add(String(target.voucherNo).trim());
+      this.vouchers = this.vouchers.filter(v => v.id !== target.id && v.voucherNo !== target.voucherNo);
+      this.recalculateAllLedgerBalances();
+      await this.internalSyncToGoogleSheets(false, ['Journal_Vouchers', 'Chart_Of_Accounts']);
+      return { success: true, accounts: this.accounts };
     });
   }
 

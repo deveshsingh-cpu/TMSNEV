@@ -38,6 +38,8 @@ import {
   MemberLifecycleRequest,
   FeeReceipt,
   ExpenseRecord,
+  IncomeRecord,
+  JournalVoucher,
   MaintenanceRequest,
   NavigationTab,
   FeeFollowUpRecord,
@@ -72,6 +74,8 @@ interface DashboardViewProps {
   attendanceRecords?: TripAttendanceRecord[];
   memberRequests?: MemberLifecycleRequest[];
   feeReceipts: FeeReceipt[];
+  incomes?: IncomeRecord[];
+  vouchers?: JournalVoucher[];
   expenses: ExpenseRecord[];
   maintenance: MaintenanceRequest[];
   feeFollowUps?: FeeFollowUpRecord[];
@@ -153,6 +157,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   attendanceRecords = [],
   memberRequests = [],
   feeReceipts = [],
+  incomes = [],
+  vouchers = [],
   expenses = [],
   maintenance = [],
   feeFollowUps = [],
@@ -481,10 +487,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         vehicles,
         invoices: [],
         receipts: feeReceipts,
-        incomes: [],
+        incomes,
         expenses,
+        vouchers,
       }),
-    [activeFinancialCampus, students, routes, vehicles, feeReceipts, expenses]
+    [activeFinancialCampus, students, routes, vehicles, feeReceipts, incomes, expenses, vouchers]
   );
 
   const campusFinSr = React.useMemo(
@@ -495,10 +502,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         vehicles,
         invoices: [],
         receipts: feeReceipts,
-        incomes: [],
+        incomes,
         expenses,
+        vouchers,
       }),
-    [students, routes, vehicles, feeReceipts, expenses]
+    [students, routes, vehicles, feeReceipts, incomes, expenses, vouchers]
   );
 
   const campusFinJr = React.useMemo(
@@ -509,10 +517,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         vehicles,
         invoices: [],
         receipts: feeReceipts,
-        incomes: [],
+        incomes,
         expenses,
+        vouchers,
       }),
-    [students, routes, vehicles, feeReceipts, expenses]
+    [students, routes, vehicles, feeReceipts, incomes, expenses, vouchers]
   );
 
   const activeStudents = campusScopedStudents.filter((s) => s.transportStatus === 'Active').length;
@@ -3247,6 +3256,12 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </div>
             <div className="text-[10px] text-emerald-700/80 mt-0.5">
               Cash Fee: ₹{campusFinActive.feeCash.toLocaleString('en-IN')} • Cash Exp: ₹{campusFinActive.expenseCash.toLocaleString('en-IN')}
+              {campusFinActive.cashDepositedToBank > 0 && (
+                <> • Bank Dep: -₹{campusFinActive.cashDepositedToBank.toLocaleString('en-IN')}</>
+              )}
+              {campusFinActive.cashWithdrawnFromBank > 0 && (
+                <> • Bank Wdr: +₹{campusFinActive.cashWithdrawnFromBank.toLocaleString('en-IN')}</>
+              )}
             </div>
           </div>
 
@@ -3260,6 +3275,12 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </div>
             <div className="text-[10px] text-sky-700/80 mt-0.5">
               Online Fee: ₹{campusFinActive.feeOnline.toLocaleString('en-IN')} • Online Exp: ₹{campusFinActive.expenseOnline.toLocaleString('en-IN')}
+              {campusFinActive.cashDepositedToBank > 0 && (
+                <> • Cash Dep: +₹{campusFinActive.cashDepositedToBank.toLocaleString('en-IN')}</>
+              )}
+              {campusFinActive.cashWithdrawnFromBank > 0 && (
+                <> • Cash Wdr: -₹{campusFinActive.cashWithdrawnFromBank.toLocaleString('en-IN')}</>
+              )}
             </div>
           </div>
 

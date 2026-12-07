@@ -21,6 +21,7 @@ import {
   getExpenseCampus,
   getIncomeCampus,
   getVoucherCampus,
+  getVoucherCashBankContraEffect,
   vehicleServesCampus,
   matchesCampusFilter,
   calculateCampusFinancials,
@@ -72,6 +73,25 @@ interface AccountsViewProps {
   ) => Promise<any>;
   onDeleteExpense?: (id: string) => Promise<void>;
   onCreateVoucher: (data: Omit<JournalVoucher, 'id' | 'voucherNo' | 'totalDebit' | 'totalCredit' | 'status'>) => Promise<any>;
+  onDepositCashToBank?: (data: {
+    campus: 'Sr' | 'Jr';
+    date?: string;
+    amount: number;
+    bankAccountName?: string;
+    referenceNo?: string;
+    narration?: string;
+    depositedBy?: string;
+  }) => Promise<any>;
+  onWithdrawFromBank?: (data: {
+    campus: 'Sr' | 'Jr';
+    date?: string;
+    amount: number;
+    bankAccountName?: string;
+    referenceNo?: string;
+    narration?: string;
+    depositedBy?: string;
+  }) => Promise<any>;
+  onDeleteVoucher?: (id: string) => Promise<void>;
 }
 
 export const AccountsView: React.FC<AccountsViewProps> = ({
@@ -105,6 +125,9 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
   onUpdateExpense,
   onDeleteExpense,
   onCreateVoucher,
+  onDepositCashToBank,
+  onWithdrawFromBank,
+  onDeleteVoucher,
 }) => {
   const expenseHeads = React.useMemo(() => {
     const getBucket = (h: ExpenseHead) => {
@@ -292,7 +315,7 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
     matchesCampusFilter(getVoucherCampus(v, students, vehicles, routes), selectedCampus)
   );
 
-  // Separate Campus Financial Calculations (Cash, Online/UPI/Bank, Inflow, Expense, Net Balance)
+  // Separate Campus Financial Calculations (Cash, Online/UPI/Bank, Inflow, Expense, Contra Bank Deposits, Net Balance)
   const activeCampusStats = calculateCampusFinancials(selectedCampus, {
     students,
     routes,
@@ -301,6 +324,7 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
     receipts,
     incomes,
     expenses,
+    vouchers,
   });
   const srCampusStats = calculateCampusFinancials('Sr', {
     students,
@@ -310,6 +334,7 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
     receipts,
     incomes,
     expenses,
+    vouchers,
   });
   const jrCampusStats = calculateCampusFinancials('Jr', {
     students,
@@ -319,6 +344,7 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
     receipts,
     incomes,
     expenses,
+    vouchers,
   });
 
   // Day Book Filters (Supports Single Date / Back-Date, Date Range, or All Dates)
@@ -438,16 +464,101 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
   }, [selectedCampus, lockedCampus, scopedStudents.length, scopedVehicles.length]);
 
   // New Journal Voucher Modal State
+  const defaultBankAcc = accounts.find((a) => a.id === 'acc-102' || a.code === '1020');
+  const defaultCashAcc = accounts.find((a) => a.id === 'acc-101' || a.code === '1010');
+  const defaultExpAcc = accounts.find((a) => a.id === 'acc-501' || a.code === '5010');
   const [isVoucherModalOpen, setIsVoucherModalOpen] = useState(false);
   const [vchDate, setVchDate] = useState(todayStr);
   const [vchType, setVchType] = useState<JournalVoucher['voucherType']>('Journal');
   const [vchNarration, setVchNarration] = useState('');
   const [vchLines, setVchLines] = useState<JournalLine[]>([
-    { accountId: 'acc-5010', accountCode: '5010', accountName: 'Fuel & CNG Expense', debit: 0, credit: 0, costCenter: vehicles[0]?.registrationNumber || '' },
-    { accountId: 'acc-1010', accountCode: '1010', accountName: 'Cash in Hand (Transport Counter)', debit: 0, credit: 0 },
+    {
+      accountId: defaultExpAcc?.id || 'acc-501',
+      accountCode: defaultExpAcc?.code || '5010',
+      accountName: defaultExpAcc?.name || 'Vehicle Fuel Expense (Diesel / CNG)',
+      debit: 0,
+      credit: 0,
+      costCenter: vehicles[0]?.registrationNumber || '',
+    },
+    {
+      accountId: defaultCashAcc?.id || 'acc-101',
+      accountCode: defaultCashAcc?.code || '1010',
+      accountName: defaultCashAcc?.name || 'Cash in Hand (Transport Counter)',
+      debit: 0,
+      credit: 0,
+    },
   ]);
   const [vchError, setVchError] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
+
+  // Cash <-> Bank Contra Transfer Modal State (Deposit or Withdrawal)
+  const [isBankDepositModalOpen, setIsBankDepositModalOpen] = useState(false);
+  const [contraTransferMode, setContraTransferMode] = useState<'deposit' | 'withdrawal'>('deposit');
+  const [depositCampus, setDepositCampus] = useState<ResolvedCampus>(
+    lockedCampus || (selectedCampus === 'Jr' ? 'Jr' : 'Sr')
+  );
+  const [depositDate, setDepositDate] = useState<string>(todayStr);
+  const [depositAmount, setDepositAmount] = useState<string>('');
+  const [depositBankName, setDepositBankName] = useState<string>(
+    defaultBankAcc?.name || 'State Bank of India - School Transport A/C'
+  );
+  const [depositRefNo, setDepositRefNo] = useState<string>('');
+  const [depositBy, setDepositBy] = useState<string>(currentRole);
+  const [depositNarration, setDepositNarration] = useState<string>('');
+  const [depositError, setDepositError] = useState<string | null>(null);
+  const [isSavingDeposit, setIsSavingDeposit] = useState<boolean>(false);
+
+  const openBankTransferModal = (mode: 'deposit' | 'withdrawal') => {
+    setContraTransferMode(mode);
+    setDepositCampus(lockedCampus || (selectedCampus === 'Jr' ? 'Jr' : 'Sr'));
+    setDepositDate(todayStr);
+    setDepositAmount('');
+    setDepositBankName(defaultBankAcc?.name || 'State Bank of India - School Transport A/C');
+    setDepositRefNo('');
+    setDepositBy(currentRole);
+    setDepositNarration('');
+    setDepositError(null);
+    setIsBankDepositModalOpen(true);
+  };
+
+  const handleBankDepositSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const handler = contraTransferMode === 'withdrawal' ? onWithdrawFromBank : onDepositCashToBank;
+    if (!handler) return;
+    setDepositError(null);
+    const amt = Number(depositAmount);
+    if (!Number.isFinite(amt) || amt <= 0) {
+      setDepositError(
+        contraTransferMode === 'withdrawal'
+          ? 'Please enter a valid withdrawal amount greater than ₹0.'
+          : 'Please enter a valid deposit amount greater than ₹0.'
+      );
+      return;
+    }
+    try {
+      setIsSavingDeposit(true);
+      await handler({
+        campus: lockedCampus || depositCampus,
+        date: isAdmin ? depositDate : todayStr,
+        amount: amt,
+        bankAccountName:
+          depositBankName.trim() || defaultBankAcc?.name || 'State Bank of India - School Transport A/C',
+        referenceNo: depositRefNo.trim() || undefined,
+        narration: depositNarration.trim() || undefined,
+        depositedBy: depositBy.trim() || currentRole,
+      });
+      setIsBankDepositModalOpen(false);
+    } catch (err: any) {
+      setDepositError(
+        err?.message ||
+          (contraTransferMode === 'withdrawal'
+            ? 'Failed to record Bank-to-Cash withdrawal.'
+            : 'Failed to record Cash-to-Bank deposit.')
+      );
+    } finally {
+      setIsSavingDeposit(false);
+    }
+  };
 
   const handleIncomeAttachmentUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -596,6 +707,18 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
     })
     .sort((a, b) => normalizeEntryDate(b.date).localeCompare(normalizeEntryDate(a.date)));
 
+  const filteredDayBookContras = scopedVouchers
+    .map((v) => ({ voucher: v, effect: getVoucherCashBankContraEffect(v) }))
+    .filter(({ voucher, effect }) => {
+      if (!effect.isContra) return false;
+      const d = normalizeEntryDate(voucher.date);
+      if (dayBookDateFrom && d < dayBookDateFrom) return false;
+      if (dayBookDateTo && d > dayBookDateTo) return false;
+      if (dayBookModeFilter === 'UPI') return false;
+      return true;
+    })
+    .sort((a, b) => normalizeEntryDate(b.voucher.date).localeCompare(normalizeEntryDate(a.voucher.date)));
+
   const totalDayBookIncome = filteredDayBookIncomes.reduce((s, i) => s + i.amount, 0);
   const totalDayBookIncomeCash = filteredDayBookIncomes.filter(i => i.toMode === 'Cash').reduce((s, i) => s + i.amount, 0);
   const totalDayBookIncomeDigital = totalDayBookIncome - totalDayBookIncomeCash;
@@ -603,6 +726,15 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
   const totalDayBookExpense = filteredDayBookExpenses.reduce((s, e) => s + e.amount, 0);
   const totalDayBookExpenseCash = filteredDayBookExpenses.filter(e => e.paymentMode === 'Cash').reduce((s, e) => s + e.amount, 0);
   const totalDayBookExpenseDigital = totalDayBookExpense - totalDayBookExpenseCash;
+
+  const totalDayBookBankDeposits = filteredDayBookContras.reduce(
+    (s, item) => s + item.effect.cashDepositedToBank,
+    0
+  );
+  const totalDayBookBankWithdrawals = filteredDayBookContras.reduce(
+    (s, item) => s + item.effect.cashWithdrawnFromBank,
+    0
+  );
 
   const netDayBookProfit = totalDayBookIncome - totalDayBookExpense;
 
@@ -619,6 +751,10 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
     periodCashOut: number;
     periodOnlineOut: number;
     periodTotalOut: number;
+    openingCashDepositedToBank: number;
+    openingCashWithdrawnFromBank: number;
+    periodCashDepositedToBank: number;
+    periodCashWithdrawnFromBank: number;
     periodNetCash: number;
     periodNetOnline: number;
     periodNetTotal: number;
@@ -637,6 +773,9 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
     const campExpenses = approvedExpenses.filter((exp) =>
       matchesCampusFilter(getExpenseCampus(exp, vehicles, routes, students), campusFilter)
     );
+    const campVouchers = vouchers.filter((v) =>
+      matchesCampusFilter(getVoucherCampus(v, students, vehicles, routes), campusFilter)
+    );
 
     const isModeAllowed = (mode: string) => {
       if (dayBookModeFilter === 'all') return true;
@@ -647,11 +786,19 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
     let openingOnlineIn = 0;
     let openingCashOut = 0;
     let openingOnlineOut = 0;
+    let openingContraCashDelta = 0;
+    let openingContraBankDelta = 0;
+    let openingCashDepositedToBank = 0;
+    let openingCashWithdrawnFromBank = 0;
 
     let periodCashIn = 0;
     let periodOnlineIn = 0;
     let periodCashOut = 0;
     let periodOnlineOut = 0;
+    let periodContraCashDelta = 0;
+    let periodContraBankDelta = 0;
+    let periodCashDepositedToBank = 0;
+    let periodCashWithdrawnFromBank = 0;
 
     const processInflow = (dRaw: string, modeRaw: string, amtRaw: number) => {
       const d = normalizeEntryDate(dRaw);
@@ -693,20 +840,41 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
       processOutflow(exp.date, exp.paymentMode || 'Cash', Number(exp.amount || 0))
     );
 
-    const openingCash = openingCashIn - openingCashOut;
-    const openingOnline = openingOnlineIn - openingOnlineOut;
+    campVouchers.forEach((v) => {
+      const eff = getVoucherCashBankContraEffect(v);
+      if (!eff.isContra) return;
+      const d = normalizeEntryDate(v.date);
+      const applyCash = dayBookModeFilter === 'all' || dayBookModeFilter === 'Cash';
+      const applyBank = dayBookModeFilter === 'all' || dayBookModeFilter === 'Bank';
+      if (!applyCash && !applyBank) return;
+
+      if (dayBookDateFrom && d < dayBookDateFrom) {
+        if (applyCash) openingContraCashDelta += eff.cashDelta;
+        if (applyBank) openingContraBankDelta += eff.bankDelta;
+        openingCashDepositedToBank += eff.cashDepositedToBank;
+        openingCashWithdrawnFromBank += eff.cashWithdrawnFromBank;
+      } else if ((!dayBookDateFrom || d >= dayBookDateFrom) && (!dayBookDateTo || d <= dayBookDateTo)) {
+        if (applyCash) periodContraCashDelta += eff.cashDelta;
+        if (applyBank) periodContraBankDelta += eff.bankDelta;
+        periodCashDepositedToBank += eff.cashDepositedToBank;
+        periodCashWithdrawnFromBank += eff.cashWithdrawnFromBank;
+      }
+    });
+
+    const openingCash = openingCashIn - openingCashOut + openingContraCashDelta;
+    const openingOnline = openingOnlineIn - openingOnlineOut + openingContraBankDelta;
     const openingTotal = openingCash + openingOnline;
 
     const periodTotalIn = periodCashIn + periodOnlineIn;
     const periodTotalOut = periodCashOut + periodOnlineOut;
 
-    const periodNetCash = periodCashIn - periodCashOut;
-    const periodNetOnline = periodOnlineIn - periodOnlineOut;
-    const periodNetTotal = periodTotalIn - periodTotalOut;
+    const periodNetCash = periodCashIn - periodCashOut + periodContraCashDelta;
+    const periodNetOnline = periodOnlineIn - periodOnlineOut + periodContraBankDelta;
+    const periodNetTotal = periodNetCash + periodNetOnline;
 
     const closingCash = openingCash + periodNetCash;
     const closingOnline = openingOnline + periodNetOnline;
-    const closingTotal = openingTotal + periodNetTotal;
+    const closingTotal = closingCash + closingOnline;
 
     return {
       campus: campusFilter,
@@ -725,6 +893,10 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
       periodCashOut,
       periodOnlineOut,
       periodTotalOut,
+      openingCashDepositedToBank,
+      openingCashWithdrawnFromBank,
+      periodCashDepositedToBank,
+      periodCashWithdrawnFromBank,
       periodNetCash,
       periodNetOnline,
       periodNetTotal,
@@ -965,6 +1137,16 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
           </div>
           <div style="font-size: 10px; font-family: monospace; color: #0f172a; font-weight: 700; margin-top: 4px; border-top: 1px dashed #cbd5e1; padding-top: 3px;">
             Period Net Flow: ₹${activeDayBookBalance.periodNetTotal.toLocaleString('en-IN')}
+            ${
+              activeDayBookBalance.periodCashDepositedToBank > 0
+                ? `<br/><span style="color:#0369a1;">Bank Dep (Contra): ₹${activeDayBookBalance.periodCashDepositedToBank.toLocaleString('en-IN')} (Cash → Bank)</span>`
+                : ''
+            }
+            ${
+              activeDayBookBalance.periodCashWithdrawnFromBank > 0
+                ? `<br/><span style="color:#047857;">Bank Wdr (Contra): ₹${activeDayBookBalance.periodCashWithdrawnFromBank.toLocaleString('en-IN')} (Bank → Cash)</span>`
+                : ''
+            }
           </div>
         </td>
 
@@ -980,7 +1162,17 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
           </div>
           <div style="font-size: 9.5px; color: #064e3b; margin-top: 4px; font-family: monospace;">
             • Op. Cash: ₹${activeDayBookBalance.openingCash.toLocaleString('en-IN')}<br/>
-            • (+) Cash In: ₹${activeDayBookBalance.periodCashIn.toLocaleString('en-IN')} | (-) Cash Out: ₹${activeDayBookBalance.periodCashOut.toLocaleString('en-IN')}<br/>
+            • (+) Cash In: ₹${activeDayBookBalance.periodCashIn.toLocaleString('en-IN')} | (-) Cash Exp: ₹${activeDayBookBalance.periodCashOut.toLocaleString('en-IN')}<br/>
+            ${
+              activeDayBookBalance.periodCashDepositedToBank > 0
+                ? `• (-) Deposited to Bank: <strong>₹${activeDayBookBalance.periodCashDepositedToBank.toLocaleString('en-IN')}</strong><br/>`
+                : ''
+            }
+            ${
+              activeDayBookBalance.periodCashWithdrawnFromBank > 0
+                ? `• (+) Withdrawn from Bank: <strong>₹${activeDayBookBalance.periodCashWithdrawnFromBank.toLocaleString('en-IN')}</strong><br/>`
+                : ''
+            }
             • Day Net Cash: <strong>₹${activeDayBookBalance.periodNetCash.toLocaleString('en-IN')}</strong>
           </div>
         </td>
@@ -997,7 +1189,7 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
           </div>
           <div style="font-size: 10px; color: #0f172a; margin-top: 4px; font-family: monospace;">
             • Closing Net Cash: <strong>₹${activeDayBookBalance.closingCash.toLocaleString('en-IN')}</strong><br/>
-            • Closing Online/Bank: <strong>₹${activeDayBookBalance.closingOnline.toLocaleString('en-IN')}</strong>
+            • Closing Online/Bank: <strong style="color:#0369a1;">₹${activeDayBookBalance.closingOnline.toLocaleString('en-IN')}</strong>
           </div>
         </td>
       </tr>
@@ -1082,10 +1274,34 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
       </tr>
       <tr style="background: #ecfdf5; font-weight: 800;">
         <td colspan="8" style="border: 1px solid #94a3b8; padding: 6px 8px; text-align: right; color: #065f46;">
-          NET CASH IN HAND (${activeDayBookBalance.campusLabel}) [Opening Cash ₹${activeDayBookBalance.openingCash.toLocaleString('en-IN')} + Cash In ₹${activeDayBookBalance.periodCashIn.toLocaleString('en-IN')} - Cash Out ₹${activeDayBookBalance.periodCashOut.toLocaleString('en-IN')}]:
+          NET CASH IN HAND (${activeDayBookBalance.campusLabel}) [Opening Cash ₹${activeDayBookBalance.openingCash.toLocaleString('en-IN')} + Cash In ₹${activeDayBookBalance.periodCashIn.toLocaleString('en-IN')} - Cash Exp ₹${activeDayBookBalance.periodCashOut.toLocaleString('en-IN')}${
+            activeDayBookBalance.periodCashDepositedToBank > 0
+              ? ` - Bank Deposits ₹${activeDayBookBalance.periodCashDepositedToBank.toLocaleString('en-IN')}`
+              : ''
+          }${
+            activeDayBookBalance.periodCashWithdrawnFromBank > 0
+              ? ` + Bank Withdrawals ₹${activeDayBookBalance.periodCashWithdrawnFromBank.toLocaleString('en-IN')}`
+              : ''
+          }]:
         </td>
         <td colspan="2" style="border: 1px solid #94a3b8; padding: 6px 6px; text-align: right; font-family: monospace; font-size: 12px; color: #065f46;">
           ₹${activeDayBookBalance.closingCash.toLocaleString('en-IN')}
+        </td>
+      </tr>
+      <tr style="background: #eff6ff; font-weight: 800;">
+        <td colspan="8" style="border: 1px solid #94a3b8; padding: 6px 8px; text-align: right; color: #1d4ed8;">
+          CLOSING ONLINE / BANK BALANCE (${activeDayBookBalance.campusLabel}) [Opening ₹${activeDayBookBalance.openingOnline.toLocaleString('en-IN')} + Online In ₹${activeDayBookBalance.periodOnlineIn.toLocaleString('en-IN')} - Online Exp ₹${activeDayBookBalance.periodOnlineOut.toLocaleString('en-IN')}${
+            activeDayBookBalance.periodCashDepositedToBank > 0
+              ? ` + Cash Deposited to Bank ₹${activeDayBookBalance.periodCashDepositedToBank.toLocaleString('en-IN')}`
+              : ''
+          }${
+            activeDayBookBalance.periodCashWithdrawnFromBank > 0
+              ? ` - Withdrawn from Bank ₹${activeDayBookBalance.periodCashWithdrawnFromBank.toLocaleString('en-IN')}`
+              : ''
+          }]:
+        </td>
+        <td colspan="2" style="border: 1px solid #94a3b8; padding: 6px 6px; text-align: right; font-family: monospace; font-size: 12px; color: #1d4ed8;">
+          ₹${activeDayBookBalance.closingOnline.toLocaleString('en-IN')}
         </td>
       </tr>
       <tr style="background: #f1f5f9; font-weight: 900;">
@@ -1098,6 +1314,58 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
       </tr>
     </tfoot>
   </table>
+
+  ${
+    filteredDayBookContras.length > 0
+      ? `
+    <div style="margin-top: 14px;">
+      <div style="font-size: 11px; font-weight: 800; text-transform: uppercase; color: #0369a1; margin-bottom: 5px;">
+        Bank ↔ Cash Contra Transfers (${filteredDayBookContras.length} entries${
+          totalDayBookBankDeposits > 0 ? ` • Deposits (Cash → Bank): ₹${totalDayBookBankDeposits.toLocaleString('en-IN')}` : ''
+        }${
+          totalDayBookBankWithdrawals > 0 ? ` • Withdrawals (Bank → Cash): ₹${totalDayBookBankWithdrawals.toLocaleString('en-IN')}` : ''
+        })
+      </div>
+      <table style="width: 100%; border-collapse: collapse; font-size: 10.5px; background: #ffffff; color: #0f172a;">
+        <thead>
+          <tr style="background: #eff6ff; border-bottom: 1.5px solid #0369a1;">
+            <th style="border: 1px solid #94a3b8; padding: 5px 6px; text-align: center;">#</th>
+            <th style="border: 1px solid #94a3b8; padding: 5px 6px; text-align: left;">DATE</th>
+            <th style="border: 1px solid #94a3b8; padding: 5px 6px; text-align: center;">CAMPUS</th>
+            <th style="border: 1px solid #94a3b8; padding: 5px 6px; text-align: left;">VOUCHER NO</th>
+            <th style="border: 1px solid #94a3b8; padding: 5px 6px; text-align: center;">TRANSFER TYPE</th>
+            <th style="border: 1px solid #94a3b8; padding: 5px 6px; text-align: left;">BANK ACCOUNT</th>
+            <th style="border: 1px solid #94a3b8; padding: 5px 6px; text-align: left;">SLIP / REF NO</th>
+            <th style="border: 1px solid #94a3b8; padding: 5px 6px; text-align: left;">HANDLED BY &amp; REMARKS</th>
+            <th style="border: 1px solid #94a3b8; padding: 5px 6px; text-align: right;">AMOUNT (₹)</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${filteredDayBookContras
+            .map(({ voucher, effect }, idx) => {
+              const isWithdrawal = effect.cashWithdrawnFromBank > 0 && effect.cashDepositedToBank === 0;
+              const transferAmt = isWithdrawal ? effect.cashWithdrawnFromBank : effect.cashDepositedToBank;
+              return `
+            <tr>
+              <td style="border: 1px solid #cbd5e1; padding: 5px 6px; text-align: center;">${idx + 1}</td>
+              <td style="border: 1px solid #cbd5e1; padding: 5px 6px; font-family: monospace;">${normalizeEntryDate(voucher.date)}</td>
+              <td style="border: 1px solid #cbd5e1; padding: 5px 6px; text-align: center; font-weight: 700;">${getVoucherCampus(voucher, students, vehicles, routes)}</td>
+              <td style="border: 1px solid #cbd5e1; padding: 5px 6px; font-family: monospace; font-weight: 700;">${voucher.voucherNo}</td>
+              <td style="border: 1px solid #cbd5e1; padding: 5px 6px; text-align: center; font-weight: 700; color: ${isWithdrawal ? '#047857' : '#0369a1'};">${isWithdrawal ? 'Bank → Cash (Wdr)' : 'Cash → Bank (Dep)'}</td>
+              <td style="border: 1px solid #cbd5e1; padding: 5px 6px; font-weight: 600;">${voucher.bankAccountName || voucher.partyName || 'SBI School Transport A/C'}</td>
+              <td style="border: 1px solid #cbd5e1; padding: 5px 6px; font-family: monospace;">${voucher.referenceNo || '—'}</td>
+              <td style="border: 1px solid #cbd5e1; padding: 5px 6px;">${voucher.depositedBy ? `${voucher.depositedBy} — ` : ''}${voucher.narration || ''}</td>
+              <td style="border: 1px solid #cbd5e1; padding: 5px 6px; text-align: right; font-family: monospace; font-weight: 800; color: ${isWithdrawal ? '#047857' : '#0369a1'};">₹${transferAmt.toLocaleString('en-IN')}</td>
+            </tr>
+          `;
+            })
+            .join('')}
+        </tbody>
+      </table>
+    </div>
+  `
+      : ''
+  }
 
   <div style="margin-top: 22px; display: flex; justify-content: space-between; align-items: flex-end; font-size: 10.5px; color: #334155; border-top: 1px solid #cbd5e1; padding-top: 12px;">
     <div>
@@ -1964,11 +2232,33 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
               Financial Books, Cash in Hand &amp; Online/Bank Balance ({scopedStudents.length} Campus Members)
             </span>
           </div>
-          {!lockedCampus && (
-            <span className="text-[11px] text-slate-500 font-medium">
-              Coordinator &amp; Admin can switch between Senior (Sr), Junior (Jr), or All Campuses
-            </span>
-          )}
+          <div className="flex flex-wrap items-center gap-2">
+            {!lockedCampus && (
+              <span className="text-[11px] text-slate-500 font-medium">
+                Coordinator &amp; Admin can switch between Senior (Sr), Junior (Jr), or All Campuses
+              </span>
+            )}
+            {!isReadOnly && onDepositCashToBank && (
+              <button
+                type="button"
+                onClick={() => openBankTransferModal('deposit')}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-bold shadow-xs transition-colors cursor-pointer"
+              >
+                <Landmark className="w-3.5 h-3.5" />
+                <span>Deposit Cash to Bank</span>
+              </button>
+            )}
+            {!isReadOnly && onWithdrawFromBank && (
+              <button
+                type="button"
+                onClick={() => openBankTransferModal('withdrawal')}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-bold shadow-xs transition-colors cursor-pointer"
+              >
+                <Landmark className="w-3.5 h-3.5" />
+                <span>Withdraw from Bank</span>
+              </button>
+            )}
+          </div>
         </div>
 
         <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
@@ -1981,6 +2271,12 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
             </div>
             <div className="text-[10px] text-slate-500 font-mono mt-0.5">
               In: ₹{activeCampusStats.totalInflowCash.toLocaleString('en-IN')} • Out: ₹{activeCampusStats.expenseCash.toLocaleString('en-IN')}
+              {activeCampusStats.cashDepositedToBank > 0 && (
+                <> • Bank Dep: -₹{activeCampusStats.cashDepositedToBank.toLocaleString('en-IN')}</>
+              )}
+              {activeCampusStats.cashWithdrawnFromBank > 0 && (
+                <> • Bank Wdr: +₹{activeCampusStats.cashWithdrawnFromBank.toLocaleString('en-IN')}</>
+              )}
             </div>
           </div>
 
@@ -1993,6 +2289,12 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
             </div>
             <div className="text-[10px] text-slate-500 font-mono mt-0.5">
               In: ₹{activeCampusStats.totalInflowOnline.toLocaleString('en-IN')} • Out: ₹{activeCampusStats.expenseOnline.toLocaleString('en-IN')}
+              {activeCampusStats.cashDepositedToBank > 0 && (
+                <> • Cash Dep: +₹{activeCampusStats.cashDepositedToBank.toLocaleString('en-IN')}</>
+              )}
+              {activeCampusStats.cashWithdrawnFromBank > 0 && (
+                <> • Cash Wdr: -₹{activeCampusStats.cashWithdrawnFromBank.toLocaleString('en-IN')}</>
+              )}
             </div>
           </div>
 
@@ -2217,6 +2519,27 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
                 ]}
               />
 
+              {!isReadOnly && onDepositCashToBank && (
+                <button
+                  type="button"
+                  onClick={() => openBankTransferModal('deposit')}
+                  className="flex items-center gap-1.5 px-3 py-2 bg-sky-600 hover:bg-sky-700 text-white font-bold text-xs rounded-xl transition-colors shadow-xs cursor-pointer"
+                >
+                  <Landmark className="w-3.5 h-3.5" />
+                  <span>Deposit Cash to Bank</span>
+                </button>
+              )}
+              {!isReadOnly && onWithdrawFromBank && (
+                <button
+                  type="button"
+                  onClick={() => openBankTransferModal('withdrawal')}
+                  className="flex items-center gap-1.5 px-3 py-2 bg-teal-600 hover:bg-teal-700 text-white font-bold text-xs rounded-xl transition-colors shadow-xs cursor-pointer"
+                >
+                  <Landmark className="w-3.5 h-3.5" />
+                  <span>Withdraw from Bank</span>
+                </button>
+              )}
+
               {isAdmin && (
                 <>
                   <button
@@ -2373,6 +2696,7 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
                     className="w-full p-2 border border-slate-200 rounded-xl text-xs font-medium bg-slate-50"
                   >
                     <option value="all">All Voucher Types</option>
+                    <option value="Contra">Bank ↔ Cash Transfers (Contra)</option>
                     <option value="Journal">Journal Vouchers</option>
                     <option value="Payment">Payment Vouchers</option>
                     <option value="Receipt">Receipt Vouchers</option>
@@ -2400,6 +2724,26 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
                   { header: 'Status', accessor: (v) => v.status },
                 ]}
               />
+              {!isReadOnly && onDepositCashToBank && (
+                <button
+                  type="button"
+                  onClick={() => openBankTransferModal('deposit')}
+                  className="flex items-center gap-1.5 px-3.5 py-2 bg-sky-600 hover:bg-sky-700 text-white font-bold text-xs rounded-xl transition-colors shadow-xs cursor-pointer"
+                >
+                  <Landmark className="w-4 h-4" />
+                  <span>Deposit Cash to Bank</span>
+                </button>
+              )}
+              {!isReadOnly && onWithdrawFromBank && (
+                <button
+                  type="button"
+                  onClick={() => openBankTransferModal('withdrawal')}
+                  className="flex items-center gap-1.5 px-3.5 py-2 bg-teal-600 hover:bg-teal-700 text-white font-bold text-xs rounded-xl transition-colors shadow-xs cursor-pointer"
+                >
+                  <Landmark className="w-4 h-4" />
+                  <span>Withdraw from Bank</span>
+                </button>
+              )}
               {isAdmin && (
                 <button
                   onClick={() => setIsVoucherModalOpen(true)}
@@ -2738,6 +3082,12 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
                 </div>
                 <div className="text-[10px] text-slate-600 font-mono mt-1">
                   Cash In: ₹{activeDayBookBalance.periodCashIn.toLocaleString('en-IN')} • Cash Out: ₹{activeDayBookBalance.periodCashOut.toLocaleString('en-IN')}
+                  {activeDayBookBalance.periodCashDepositedToBank > 0 && (
+                    <> • Bank Dep: ₹{activeDayBookBalance.periodCashDepositedToBank.toLocaleString('en-IN')}</>
+                  )}
+                  {activeDayBookBalance.periodCashWithdrawnFromBank > 0 && (
+                    <> • Bank Wdr: ₹{activeDayBookBalance.periodCashWithdrawnFromBank.toLocaleString('en-IN')}</>
+                  )}
                 </div>
               </div>
 
@@ -2755,6 +3105,15 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
                 </div>
                 <div className="text-[10px] text-emerald-900 font-mono mt-0.5">
                   Op. Cash ₹{activeDayBookBalance.openingCash.toLocaleString('en-IN')} + Day Net Cash ₹{activeDayBookBalance.periodNetCash.toLocaleString('en-IN')}
+                  {(activeDayBookBalance.periodCashDepositedToBank > 0 ||
+                    activeDayBookBalance.periodCashWithdrawnFromBank > 0) && (
+                    <>
+                      {' '}
+                      ({activeDayBookBalance.periodCashDepositedToBank > 0 ? `Dep -₹${activeDayBookBalance.periodCashDepositedToBank.toLocaleString('en-IN')}` : ''}
+                      {activeDayBookBalance.periodCashDepositedToBank > 0 && activeDayBookBalance.periodCashWithdrawnFromBank > 0 ? ', ' : ''}
+                      {activeDayBookBalance.periodCashWithdrawnFromBank > 0 ? `Wdr +₹${activeDayBookBalance.periodCashWithdrawnFromBank.toLocaleString('en-IN')}` : ''})
+                    </>
+                  )}
                 </div>
               </div>
 
@@ -2970,6 +3329,144 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
             </div>
           </div>
 
+          {/* Bank <-> Cash Contra Transfers (Deposits & Withdrawals) */}
+          {(filteredDayBookContras.length > 0 ||
+            (!isReadOnly && (onDepositCashToBank || onWithdrawFromBank))) && (
+            <div className="bg-white rounded-2xl border border-sky-200 shadow-2xs overflow-hidden">
+              <div className="px-4 py-3 bg-sky-50/80 border-b border-sky-200 flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-bold text-sky-950 flex items-center gap-1.5">
+                    <Landmark className="w-4 h-4 text-sky-700" />
+                    <span>Bank ↔ Cash Contra Transfers (Deposits &amp; Withdrawals) — {activeDayBookBalance.campusLabel}</span>
+                  </h3>
+                  <span className="text-[10px] text-sky-800">
+                    {dayBookPeriodDisplay} • Cash-to-Bank deposits decrease Cash &amp; increase Bank; Bank-to-Cash withdrawals increase Cash &amp; decrease Bank
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  {totalDayBookBankDeposits > 0 && (
+                    <span className="font-mono font-bold text-xs text-sky-900">
+                      Deposited: ₹{totalDayBookBankDeposits.toLocaleString('en-IN')}
+                    </span>
+                  )}
+                  {totalDayBookBankWithdrawals > 0 && (
+                    <span className="font-mono font-bold text-xs text-teal-800">
+                      Withdrawn: ₹{totalDayBookBankWithdrawals.toLocaleString('en-IN')}
+                    </span>
+                  )}
+                  {!isReadOnly && onDepositCashToBank && (
+                    <button
+                      type="button"
+                      onClick={() => openBankTransferModal('deposit')}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-[11px] font-bold cursor-pointer"
+                    >
+                      <Plus className="w-3 h-3" />
+                      <span>Deposit Cash</span>
+                    </button>
+                  )}
+                  {!isReadOnly && onWithdrawFromBank && (
+                    <button
+                      type="button"
+                      onClick={() => openBankTransferModal('withdrawal')}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-teal-600 hover:bg-teal-700 text-white text-[11px] font-bold cursor-pointer"
+                    >
+                      <Plus className="w-3 h-3" />
+                      <span>Withdraw Cash</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {filteredDayBookContras.length === 0 ? (
+                <div className="px-4 py-4 text-center text-xs text-slate-400">
+                  No Bank deposits or withdrawals recorded for the selected date / filter.
+                </div>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-[11px]">
+                    <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 font-bold uppercase">
+                      <tr>
+                        <th className="py-2 px-3">Date</th>
+                        <th className="py-2 px-2.5">Voucher No.</th>
+                        <th className="py-2 px-2.5">Transfer Type</th>
+                        <th className="py-2 px-2.5">Campus</th>
+                        <th className="py-2 px-2.5">Bank Account</th>
+                        <th className="py-2 px-2.5">Slip / Ref No.</th>
+                        <th className="py-2 px-2.5">Remarks / Handled By</th>
+                        <th className="py-2 px-3 text-right font-mono">Amount</th>
+                        {isAdmin && onDeleteVoucher && <th className="py-2 px-2.5 text-right">Action</th>}
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {filteredDayBookContras.map(({ voucher: v, effect }) => {
+                        const vCamp = getVoucherCampus(v, students, vehicles, routes);
+                        const bankLine = v.lines.find(
+                          (l) => l.accountId === 'acc-102' || l.accountCode === '1020'
+                        );
+                        const isWithdrawal = effect.cashWithdrawnFromBank > 0 && effect.cashDepositedToBank === 0;
+                        const amt = isWithdrawal ? effect.cashWithdrawnFromBank : effect.cashDepositedToBank;
+                        return (
+                          <tr key={v.id} className={isWithdrawal ? 'hover:bg-teal-50/40' : 'hover:bg-sky-50/40'}>
+                            <td className="py-2 px-3 font-mono text-slate-600 whitespace-nowrap">
+                              {normalizeEntryDate(v.date)}
+                            </td>
+                            <td className="py-2 px-2.5 font-mono font-bold text-slate-900">
+                              {v.voucherNo}
+                            </td>
+                            <td className="py-2 px-2.5 whitespace-nowrap">
+                              <span className={`px-1.5 py-0.5 rounded font-bold text-[10px] ${
+                                isWithdrawal ? 'bg-teal-100 text-teal-900' : 'bg-sky-100 text-sky-900'
+                              }`}>
+                                {isWithdrawal ? 'Bank → Cash (Wdr)' : 'Cash → Bank (Dep)'}
+                              </span>
+                            </td>
+                            <td className="py-2 px-2.5">
+                              <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-800 font-bold text-[10px]">
+                                {vCamp}
+                              </span>
+                            </td>
+                            <td className="py-2 px-2.5 font-semibold text-sky-900">
+                              {v.bankAccountName || bankLine?.accountName || 'School Bank Account'}
+                            </td>
+                            <td className="py-2 px-2.5 font-mono text-slate-600">
+                              {v.referenceNo || '—'}
+                            </td>
+                            <td className="py-2 px-2.5 text-slate-600">
+                              <div>{v.narration}</div>
+                              {v.depositedBy && (
+                                <span className="text-[9px] text-slate-400">By: {v.depositedBy}</span>
+                              )}
+                            </td>
+                            <td className={`py-2 px-3 text-right font-mono font-bold whitespace-nowrap ${
+                              isWithdrawal ? 'text-teal-700' : 'text-sky-700'
+                            }`}>
+                              <div>₹{amt.toLocaleString('en-IN')}</div>
+                              <span className="text-[9px] font-sans font-semibold text-slate-500">
+                                {isWithdrawal ? 'Cash ↑ / Bank ↓' : 'Cash ↓ / Bank ↑'}
+                              </span>
+                            </td>
+                            {isAdmin && onDeleteVoucher && (
+                              <td className="py-2 px-2.5 text-right">
+                                <button
+                                  type="button"
+                                  onClick={() => onDeleteVoucher(v.id)}
+                                  className="p-1 text-rose-600 hover:bg-rose-50 rounded-md cursor-pointer"
+                                  title="Delete Contra Transfer Voucher (Admin)"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </td>
+                            )}
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Bottom Day Book Summary Bar (Opening, Period Income, Period Expense, Net Cash & Closing Balance) */}
           <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
             <div className="bg-white p-4 rounded-2xl border-2 border-slate-200 shadow-2xs flex items-center justify-between">
@@ -3023,6 +3520,16 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
                 <span className="text-[10px] text-slate-300 block">
                   Closing Online/Bank: ₹{activeDayBookBalance.closingOnline.toLocaleString('en-IN')}
                 </span>
+                {activeDayBookBalance.periodCashDepositedToBank > 0 && (
+                  <span className="text-[10px] text-sky-300 font-mono block">
+                    Bank Dep (Contra): ₹{activeDayBookBalance.periodCashDepositedToBank.toLocaleString('en-IN')}
+                  </span>
+                )}
+                {activeDayBookBalance.periodCashWithdrawnFromBank > 0 && (
+                  <span className="text-[10px] text-teal-300 font-mono block">
+                    Bank Wdr (Contra): ₹{activeDayBookBalance.periodCashWithdrawnFromBank.toLocaleString('en-IN')}
+                  </span>
+                )}
               </div>
               <div className="text-xl font-bold font-mono text-white">
                 ₹{activeDayBookBalance.closingTotal.toLocaleString('en-IN')}
@@ -3425,22 +3932,50 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
               {filteredVouchers.length === 0 ? (
                 <div className="py-8 text-center text-slate-400">No journal vouchers match your search.</div>
               ) : (
-                filteredVouchers.map((vch) => (
+                filteredVouchers.map((vch) => {
+                  const vCamp = getVoucherCampus(vch, students, vehicles, routes);
+                  const canDeleteVoucher =
+                    isAdmin && onDeleteVoucher && !String(vch.voucherNo || '').startsWith('JV-EXP-');
+                  return (
                   <div key={vch.id} className="p-4 space-y-2 hover:bg-slate-50/50 transition-colors">
                     <div className="flex flex-wrap items-center justify-between gap-3">
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         <span className="font-mono font-bold text-slate-900 text-sm">{vch.voucherNo}</span>
-                        <span className="bg-amber-100 text-amber-900 px-2 py-0.5 rounded-md font-bold text-[10px]">
+                        <span className={`px-2 py-0.5 rounded-md font-bold text-[10px] ${
+                          vch.voucherType === 'Contra'
+                            ? 'bg-sky-100 text-sky-900'
+                            : 'bg-amber-100 text-amber-900'
+                        }`}>
                           {vch.voucherType}
                         </span>
+                        <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-bold text-[10px]">
+                          {vCamp} Campus
+                        </span>
+                        {vch.referenceNo && (
+                          <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 font-mono text-[10px]">
+                            Ref: {vch.referenceNo}
+                          </span>
+                        )}
                         <span className="text-slate-500 font-mono text-[11px]">{vch.date}</span>
                         <span className="text-emerald-700 font-semibold text-[10px] bg-emerald-50 px-2 py-0.5 rounded-sm">
                           {vch.status}
                         </span>
                       </div>
 
-                      <div className="font-mono font-bold text-slate-900 text-sm">
-                        Total: ₹{vch.totalDebit.toLocaleString('en-IN')}
+                      <div className="flex items-center gap-2">
+                        <span className="font-mono font-bold text-slate-900 text-sm">
+                          Total: ₹{vch.totalDebit.toLocaleString('en-IN')}
+                        </span>
+                        {canDeleteVoucher && (
+                          <button
+                            type="button"
+                            onClick={() => onDeleteVoucher?.(vch.id)}
+                            className="p-1 text-rose-600 hover:bg-rose-50 rounded-md cursor-pointer"
+                            title="Delete Voucher (Admin)"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
                       </div>
                     </div>
 
@@ -3462,7 +3997,8 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
                       ))}
                     </div>
                   </div>
-                ))
+                  );
+                })
               )}
             </div>
           </div>
@@ -4892,6 +5428,7 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
                     className="w-full p-2 border border-slate-300 rounded-xl text-xs bg-white font-medium"
                   >
                     <option value="Journal">Journal Voucher (JV)</option>
+                    <option value="Contra">Contra (Cash ↔ Bank)</option>
                     <option value="Payment">Payment Voucher (PV)</option>
                     <option value="Receipt">Receipt Voucher (RV)</option>
                     <option value="Settlement">Advance Settlement</option>
@@ -5205,6 +5742,281 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
           </div>
         </div>
       )}
+
+      {/* Bank <-> Cash Contra Transfer (Deposit / Withdrawal) Modal */}
+      {isBankDepositModalOpen && (() => {
+        const effCamp: ResolvedCampus = lockedCampus || depositCampus;
+        const campStats = effCamp === 'Jr' ? jrCampusStats : srCampusStats;
+        const enteredAmt = Math.max(0, Number(depositAmount) || 0);
+        const isWdr = contraTransferMode === 'withdrawal';
+        const projectedCash = isWdr
+          ? campStats.netCashBalance + enteredAmt
+          : campStats.netCashBalance - enteredAmt;
+        const projectedBank = isWdr
+          ? campStats.netOnlineBalance - enteredAmt
+          : campStats.netOnlineBalance + enteredAmt;
+        const exceedsSource = isWdr
+          ? enteredAmt > campStats.netOnlineBalance
+          : enteredAmt > campStats.netCashBalance;
+        return (
+          <div className="fixed inset-0 z-50 bg-slate-950/65 backdrop-blur-xs flex items-start sm:items-center justify-center p-3 overflow-y-auto">
+            <div className="bg-white rounded-2xl max-w-lg w-full shadow-2xl border border-slate-200 flex flex-col max-h-[90dvh] my-auto overflow-hidden text-xs">
+              <div className={`flex items-center justify-between border-b border-slate-100 px-5 py-3.5 shrink-0 ${
+                isWdr ? 'bg-teal-50/70' : 'bg-sky-50/60'
+              }`}>
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900 flex items-center gap-1.5">
+                    <Landmark className={`w-4 h-4 ${isWdr ? 'text-teal-700' : 'text-sky-700'}`} />
+                    <span>
+                      {isWdr
+                        ? 'Withdraw Cash from Bank (Contra Transfer)'
+                        : 'Deposit Cash into Bank (Contra Transfer)'}
+                    </span>
+                  </h3>
+                  <p className="text-[10px] text-slate-600 mt-0.5">
+                    {isWdr
+                      ? 'Increases Net Cash in Hand and decreases Online / Bank Balance across Day Book & Financial Books.'
+                      : 'Decreases Net Cash in Hand and increases Online / Bank Balance across Day Book & Financial Books.'}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setIsBankDepositModalOpen(false)}
+                  className="p-1 text-slate-400 hover:text-slate-600 cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              <form onSubmit={handleBankDepositSubmit} className="p-5 space-y-3.5 overflow-y-auto">
+                {/* Transfer Direction Switcher */}
+                <div className="grid grid-cols-2 gap-2 p-1 rounded-xl bg-slate-100 border border-slate-200">
+                  <button
+                    type="button"
+                    disabled={!onDepositCashToBank}
+                    onClick={() => {
+                      setContraTransferMode('deposit');
+                      setDepositError(null);
+                    }}
+                    className={`py-2 px-3 rounded-lg text-[11px] font-bold transition-all cursor-pointer ${
+                      !isWdr
+                        ? 'bg-sky-600 text-white shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Deposit to Bank (Cash ↓ / Bank ↑)
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!onWithdrawFromBank}
+                    onClick={() => {
+                      setContraTransferMode('withdrawal');
+                      setDepositError(null);
+                    }}
+                    className={`py-2 px-3 rounded-lg text-[11px] font-bold transition-all cursor-pointer ${
+                      isWdr
+                        ? 'bg-teal-600 text-white shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Withdraw from Bank (Bank ↓ / Cash ↑)
+                  </button>
+                </div>
+
+                {depositError && (
+                  <div className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 font-semibold flex items-center gap-2">
+                    <AlertTriangle className="w-4 h-4 shrink-0" />
+                    <span>{depositError}</span>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block font-semibold text-slate-700 mb-1">Campus *</label>
+                    <select
+                      value={effCamp}
+                      disabled={Boolean(lockedCampus)}
+                      onChange={(e) => setDepositCampus(e.target.value as ResolvedCampus)}
+                      className="w-full p-2.5 rounded-xl border border-slate-200 bg-slate-50 font-semibold disabled:bg-slate-100"
+                    >
+                      <option value="Sr">Senior Campus (Sr)</option>
+                      <option value="Jr">Junior Campus (Jr)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block font-semibold text-slate-700 mb-1">
+                      {isWdr ? 'Withdrawal Date *' : 'Deposit Date *'}
+                    </label>
+                    <input
+                      type="date"
+                      required
+                      value={isAdmin ? depositDate : todayStr}
+                      readOnly={!isAdmin}
+                      onChange={(e) => {
+                        if (isAdmin) setDepositDate(e.target.value);
+                      }}
+                      className={`w-full p-2.5 rounded-xl border font-mono ${
+                        isAdmin
+                          ? 'border-slate-200 bg-white text-slate-900'
+                          : 'border-slate-200 bg-slate-100 text-slate-500 cursor-not-allowed'
+                      }`}
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="font-semibold text-slate-700">
+                      {isWdr ? 'Amount to Withdraw from Bank (₹) *' : 'Cash Amount to Deposit (₹) *'}
+                    </label>
+                    {!isWdr && campStats.netCashBalance > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setDepositAmount(String(campStats.netCashBalance))}
+                        className="text-[10px] font-bold text-sky-700 hover:underline cursor-pointer"
+                      >
+                        Deposit Full Cash Balance (₹{campStats.netCashBalance.toLocaleString('en-IN')})
+                      </button>
+                    )}
+                    {isWdr && campStats.netOnlineBalance > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setDepositAmount(String(campStats.netOnlineBalance))}
+                        className="text-[10px] font-bold text-teal-700 hover:underline cursor-pointer"
+                      >
+                        Withdraw Full Bank Balance (₹{campStats.netOnlineBalance.toLocaleString('en-IN')})
+                      </button>
+                    )}
+                  </div>
+                  <input
+                    type="number"
+                    required
+                    min={1}
+                    step="any"
+                    placeholder="e.g. 25000"
+                    value={depositAmount}
+                    onChange={(e) => setDepositAmount(e.target.value)}
+                    className="w-full p-2.5 rounded-xl border border-slate-300 font-mono font-bold text-sm text-slate-900"
+                  />
+                </div>
+
+                {/* Live Impact Preview */}
+                <div className="grid grid-cols-2 gap-2.5 p-3 rounded-xl bg-slate-50 border border-slate-200 font-mono text-[11px]">
+                  <div>
+                    <span className="text-[10px] font-sans font-bold uppercase text-emerald-800 block">
+                      {effCamp} Cash in Hand
+                    </span>
+                    <div className="mt-0.5">
+                      <span className="text-slate-500">₹{campStats.netCashBalance.toLocaleString('en-IN')}</span>
+                      <span className="mx-1 text-slate-400">→</span>
+                      <strong className={projectedCash < 0 ? 'text-rose-600' : 'text-emerald-700'}>
+                        ₹{projectedCash.toLocaleString('en-IN')}
+                      </strong>
+                    </div>
+                  </div>
+                  <div>
+                    <span className="text-[10px] font-sans font-bold uppercase text-sky-800 block">
+                      {effCamp} Online / Bank Balance
+                    </span>
+                    <div className="mt-0.5">
+                      <span className="text-slate-500">₹{campStats.netOnlineBalance.toLocaleString('en-IN')}</span>
+                      <span className="mx-1 text-slate-400">→</span>
+                      <strong className={projectedBank < 0 ? 'text-rose-600' : 'text-sky-700'}>
+                        ₹{projectedBank.toLocaleString('en-IN')}
+                      </strong>
+                    </div>
+                  </div>
+                </div>
+
+                {enteredAmt > 0 && exceedsSource && (
+                  <div className="p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-[11px] flex items-center gap-2">
+                    <AlertTriangle className="w-4 h-4 shrink-0 text-amber-600" />
+                    <span>
+                      {isWdr
+                        ? `Note: Entered amount exceeds current ${effCamp} Campus Online / Bank Balance (₹${campStats.netOnlineBalance.toLocaleString('en-IN')}). Bank balance will become negative unless reconciled.`
+                        : `Note: Entered amount exceeds current ${effCamp} Campus Cash in Hand (₹${campStats.netCashBalance.toLocaleString('en-IN')}). Net Cash will become negative unless reconciled.`}
+                    </span>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block font-semibold text-slate-700 mb-1">Bank Account Name</label>
+                    <input
+                      type="text"
+                      value={depositBankName}
+                      onChange={(e) => setDepositBankName(e.target.value)}
+                      placeholder="State Bank of India - Transport A/C"
+                      className="w-full p-2.5 rounded-xl border border-slate-200"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-semibold text-slate-700 mb-1">
+                      {isWdr ? 'Cheque / ATM / Ref No.' : 'Bank Slip / Ref No.'}
+                    </label>
+                    <input
+                      type="text"
+                      value={depositRefNo}
+                      onChange={(e) => setDepositRefNo(e.target.value)}
+                      placeholder={isWdr ? 'e.g. CHQ-1042 / ATM' : 'e.g. SLIP-4092 / UTR'}
+                      className="w-full p-2.5 rounded-xl border border-slate-200 font-mono"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">
+                    {isWdr ? 'Withdrawn By' : 'Deposited By'}
+                  </label>
+                  <input
+                    type="text"
+                    value={depositBy}
+                    onChange={(e) => setDepositBy(e.target.value)}
+                    placeholder="Staff / Cashier Name"
+                    className="w-full p-2.5 rounded-xl border border-slate-200"
+                  />
+                </div>
+
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">Remarks / Narration</label>
+                  <textarea
+                    rows={2}
+                    value={depositNarration}
+                    onChange={(e) => setDepositNarration(e.target.value)}
+                    placeholder={isWdr ? 'Optional withdrawal note (e.g. petty cash / counter float)...' : 'Optional deposit note...'}
+                    className="w-full p-2.5 rounded-xl border border-slate-200"
+                  />
+                </div>
+
+                <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+                  <button
+                    type="button"
+                    onClick={() => setIsBankDepositModalOpen(false)}
+                    className="px-4 py-2 rounded-xl border border-slate-200 font-semibold text-slate-600 cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={isSavingDeposit}
+                    className={`px-5 py-2 rounded-xl text-white font-bold cursor-pointer disabled:opacity-50 ${
+                      isWdr ? 'bg-teal-600 hover:bg-teal-700' : 'bg-sky-600 hover:bg-sky-700'
+                    }`}
+                  >
+                    {isSavingDeposit
+                      ? isWdr
+                        ? 'Recording Withdrawal...'
+                        : 'Recording Deposit...'
+                      : isWdr
+                      ? 'Confirm Bank Withdrawal'
+                      : 'Confirm Cash Deposit'}
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 };

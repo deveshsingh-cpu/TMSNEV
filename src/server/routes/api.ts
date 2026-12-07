@@ -1058,8 +1058,76 @@ apiRouter.get('/vouchers', (_req: Request, res: Response) => {
 });
 apiRouter.post('/vouchers', async (req: Request, res: Response) => {
   try {
+    if (req.body?.role === 'Principal') {
+      res.status(403).json({ error: 'Principal role is view-only and cannot post vouchers.' });
+      return;
+    }
     const voucher = await sheetsDb.postJournalVoucher(req.body);
     res.json(voucher);
+  } catch (err: any) {
+    res.status(400).json({ error: err.message });
+  }
+});
+apiRouter.post('/accounts/bank-deposit', async (req: Request, res: Response) => {
+  try {
+    const { campus, date, amount, bankAccountName, referenceNo, narration, depositedBy, role } =
+      req.body || {};
+    if (role === 'Principal') {
+      res.status(403).json({ error: 'Principal role is view-only and cannot record bank deposits.' });
+      return;
+    }
+    const numericAmount = Number(amount);
+    if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
+      res.status(400).json({ error: 'Please enter a valid positive deposit amount.' });
+      return;
+    }
+    const result = await sheetsDb.recordCashToBankDeposit({
+      campus,
+      date,
+      amount: numericAmount,
+      bankAccountName,
+      referenceNo,
+      narration,
+      depositedBy,
+      role,
+    });
+    res.json(result);
+  } catch (err: any) {
+    res.status(400).json({ error: err.message });
+  }
+});
+apiRouter.post('/accounts/bank-withdrawal', async (req: Request, res: Response) => {
+  try {
+    const { campus, date, amount, bankAccountName, referenceNo, narration, depositedBy, role } =
+      req.body || {};
+    if (role === 'Principal') {
+      res.status(403).json({ error: 'Principal role is view-only and cannot record bank withdrawals.' });
+      return;
+    }
+    const numericAmount = Number(amount);
+    if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
+      res.status(400).json({ error: 'Please enter a valid positive withdrawal amount.' });
+      return;
+    }
+    const result = await sheetsDb.recordBankToCashWithdrawal({
+      campus,
+      date,
+      amount: numericAmount,
+      bankAccountName,
+      referenceNo,
+      narration,
+      depositedBy,
+      role,
+    });
+    res.json(result);
+  } catch (err: any) {
+    res.status(400).json({ error: err.message });
+  }
+});
+apiRouter.delete('/vouchers/:id', async (req: Request, res: Response) => {
+  try {
+    const result = await sheetsDb.deleteVoucher(req.params.id);
+    res.json(result);
   } catch (err: any) {
     res.status(400).json({ error: err.message });
   }

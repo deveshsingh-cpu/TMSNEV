@@ -24,8 +24,10 @@ import {
   StaffAdvanceRecord,
   OdometerLog,
   RouteMaster,
+  JournalVoucher,
 } from '../../types/index.js';
 import { PrintExportToolbar } from '../../utils/exportPrint.js';
+import { calculateCampusFinancials, getVoucherCashBankContraEffect } from '../../utils/campus.js';
 
 interface ReportsViewProps {
   schoolName?: string;
@@ -38,6 +40,7 @@ interface ReportsViewProps {
   receipts?: FeeReceipt[];
   expenses?: ExpenseRecord[];
   incomes?: IncomeRecord[];
+  vouchers?: JournalVoucher[];
   employees?: Employee[];
   staffPayrolls?: StaffPayrollRecord[];
   staffAdvances?: StaffAdvanceRecord[];
@@ -56,6 +59,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
   receipts = [],
   expenses = [],
   incomes = [],
+  vouchers = [],
   employees = [],
   staffPayrolls = [],
   staffAdvances = [],
@@ -209,6 +213,22 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
   const totalOutstandingDues = students
     .filter((s) => s.transportStatus !== 'Left')
     .reduce((acc, s) => acc + s.balanceDue, 0);
+
+  const financeCashBankSummary = calculateCampusFinancials('all', {
+    students,
+    routes,
+    vehicles,
+    invoices,
+    receipts,
+    incomes,
+    expenses,
+    vouchers,
+  });
+
+  const contraBankTransfers = vouchers
+    .map((v) => ({ voucher: v, effect: getVoucherCashBankContraEffect(v) }))
+    .filter(({ effect }) => effect.isContra && (effect.cashDepositedToBank > 0 || effect.cashWithdrawnFromBank > 0))
+    .sort((a, b) => String(b.voucher.date || '').localeCompare(String(a.voucher.date || '')));
 
   const financialLedgerRows = [
     ...receipts.map((r) => ({
@@ -776,9 +796,22 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
               <div className="text-xl font-bold font-mono text-indigo-900 mt-1">
                 ₹{(totalGrossIncome - totalApprovedExpense).toLocaleString('en-IN')}
               </div>
-              <div className="text-[11px] text-indigo-700 mt-0.5">
-                Realized cash in hand &amp; bank
+              <div className="text-[11px] text-indigo-800 font-mono mt-0.5">
+                Cash: ₹{financeCashBankSummary.netCashBalance.toLocaleString('en-IN')} • Bank/UPI: ₹{financeCashBankSummary.netOnlineBalance.toLocaleString('en-IN')}
               </div>
+              {(financeCashBankSummary.cashDepositedToBank > 0 ||
+                financeCashBankSummary.cashWithdrawnFromBank > 0) && (
+                <div className="text-[10px] text-sky-700 font-semibold mt-0.5">
+                  {financeCashBankSummary.cashDepositedToBank > 0 && (
+                    <>Bank Dep: ₹{financeCashBankSummary.cashDepositedToBank.toLocaleString('en-IN')}</>
+                  )}
+                  {financeCashBankSummary.cashDepositedToBank > 0 &&
+                    financeCashBankSummary.cashWithdrawnFromBank > 0 && <> • </>}
+                  {financeCashBankSummary.cashWithdrawnFromBank > 0 && (
+                    <>Bank Wdr: ₹{financeCashBankSummary.cashWithdrawnFromBank.toLocaleString('en-IN')}</>
+                  )}
+                </div>
+              )}
             </div>
             <div className="p-4 rounded-xl bg-amber-50 border border-amber-200">
               <span className="text-[10px] font-bold uppercase text-amber-800">Pending Member Receivables</span>
@@ -790,6 +823,72 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
               </div>
             </div>
           </div>
+
+          {contraBankTransfers.length > 0 && (
+            <div className="rounded-xl border border-sky-200 bg-sky-50/40 overflow-hidden">
+              <div className="px-4 py-2.5 bg-sky-50 border-b border-sky-200 flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-bold text-sky-950">
+                  Bank ↔ Cash Contra Transfers ({contraBankTransfers.length} entries)
+                </span>
+                <span className="text-xs font-mono font-bold text-sky-800">
+                  {financeCashBankSummary.cashDepositedToBank > 0 && (
+                    <>Deposited: ₹{financeCashBankSummary.cashDepositedToBank.toLocaleString('en-IN')} (Cash ↓ / Bank ↑)</>
+                  )}
+                  {financeCashBankSummary.cashDepositedToBank > 0 &&
+                    financeCashBankSummary.cashWithdrawnFromBank > 0 && <> • </>}
+                  {financeCashBankSummary.cashWithdrawnFromBank > 0 && (
+                    <span className="text-teal-800">
+                      Withdrawn: ₹{financeCashBankSummary.cashWithdrawnFromBank.toLocaleString('en-IN')} (Bank ↓ / Cash ↑)
+                    </span>
+                  )}
+                </span>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-white/70 border-b border-sky-200 text-slate-600 font-bold uppercase text-[10px]">
+                    <tr>
+                      <th className="py-2 px-3">Date</th>
+                      <th className="py-2 px-3">Voucher No</th>
+                      <th className="py-2 px-3">Transfer Type</th>
+                      <th className="py-2 px-3">Bank Account</th>
+                      <th className="py-2 px-3">Ref / Slip No</th>
+                      <th className="py-2 px-3">Narration / Handled By</th>
+                      <th className="py-2 px-3 text-right">Amount (₹)</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-sky-100">
+                    {contraBankTransfers.map(({ voucher, effect }) => {
+                      const isWithdrawal = effect.cashWithdrawnFromBank > 0 && effect.cashDepositedToBank === 0;
+                      const amt = isWithdrawal ? effect.cashWithdrawnFromBank : effect.cashDepositedToBank;
+                      return (
+                        <tr key={voucher.id} className="bg-white/60 hover:bg-sky-50/60">
+                          <td className="py-2 px-3 font-mono text-slate-600">{voucher.date}</td>
+                          <td className="py-2 px-3 font-mono font-bold text-slate-900">{voucher.voucherNo}</td>
+                          <td className="py-2 px-3">
+                            <span className={`px-1.5 py-0.5 rounded font-bold text-[10px] ${
+                              isWithdrawal ? 'bg-teal-100 text-teal-900' : 'bg-sky-100 text-sky-900'
+                            }`}>
+                              {isWithdrawal ? 'Bank → Cash (Wdr)' : 'Cash → Bank (Dep)'}
+                            </span>
+                          </td>
+                          <td className="py-2 px-3 font-semibold text-sky-900">
+                            {voucher.bankAccountName || 'School Bank Account'}
+                          </td>
+                          <td className="py-2 px-3 font-mono text-slate-600">{voucher.referenceNo || '—'}</td>
+                          <td className="py-2 px-3 text-slate-600">{voucher.narration}</td>
+                          <td className={`py-2 px-3 text-right font-mono font-bold ${
+                            isWithdrawal ? 'text-teal-700' : 'text-sky-700'
+                          }`}>
+                            ₹{amt.toLocaleString('en-IN')}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
 
           <div className="overflow-x-auto border border-slate-200 rounded-xl">
             <table className="w-full text-left text-xs">
