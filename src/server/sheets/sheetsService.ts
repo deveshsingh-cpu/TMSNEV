@@ -221,6 +221,7 @@ export class SheetsDatabaseManager {
   private pendingRemoteSync = false;
   private pendingRemoteOnlyTabs: Set<string> | null = new Set<string>();
   private isFlushingRemoteSync = false;
+  private directRemoteFlushCount = 0;
   private remoteSyncTimer: any = null;
   private explicitlyDeletedIds = new Set<string>();
   private recentlyRevertedStudentIds = new Set<string>();
@@ -254,16 +255,17 @@ export class SheetsDatabaseManager {
           if (lightweightIfHydrated && this.hasHydratedFromSheets) {
             return;
           }
-          const recentlyWroteLocally =
+          const hasActiveLocalSync =
             this.pendingRemoteSync ||
             this.isFlushingRemoteSync ||
+            this.directRemoteFlushCount > 0 ||
             this.queueCount > 0 ||
-            (this.lastLocalWriteAt > 0 && Date.now() - this.lastLocalWriteAt < 120000);
+            (this.lastLocalWriteAt > 0 && Date.now() - this.lastLocalWriteAt < 4000);
           if (!this.hasHydratedFromSheets) {
             await this.hydrateFromGoogleSheets(true);
-          } else if (forceFresh && !recentlyWroteLocally && Date.now() - this.lastHydratedAt > 30000) {
+          } else if (forceFresh && !hasActiveLocalSync && Date.now() - this.lastHydratedAt > 5000) {
             await this.hydrateFromGoogleSheets(true);
-          } else if (process.env.VERCEL && !recentlyWroteLocally && Date.now() - this.lastHydratedAt > 30000) {
+          } else if (process.env.VERCEL && !hasActiveLocalSync && Date.now() - this.lastHydratedAt > 15000) {
             await this.hydrateFromGoogleSheets(true);
           } else if (this.lastHydratedAt === 0) {
             await this.hydrateFromGoogleSheets(false);
@@ -1430,7 +1432,8 @@ export class SheetsDatabaseManager {
       const keepRecentLocalLedgers =
         this.pendingRemoteSync ||
         this.isFlushingRemoteSync ||
-        (this.lastLocalWriteAt > 0 && Date.now() - this.lastLocalWriteAt < 90000);
+        this.directRemoteFlushCount > 0 ||
+        (this.lastLocalWriteAt > 0 && Date.now() - this.lastLocalWriteAt < 15000);
 
       if ((tabMap.get('Staff_Attendance') || []).length >= 1) {
         const remote = this.parseRowsFromSheet<StaffAttendanceRecord>(tabMap.get('Staff_Attendance'), true);
@@ -1849,7 +1852,29 @@ export class SheetsDatabaseManager {
     return typeof val === 'string' && val.startsWith('data:') ? val : undefined;
   }
 
-  public getBootstrapSnapshot(options?: { includeAttendance?: boolean }) {
+  private toLiteReceipt(r: FeeReceipt): FeeReceipt {
+    if (typeof r.upiScreenshot === 'string' && r.upiScreenshot.startsWith('data:')) {
+      const isPdf = r.upiScreenshot.startsWith('data:application/pdf');
+      return {
+        ...r,
+        upiScreenshot: `/api/attachments/receipt/${encodeURIComponent(r.id)}?v=${r.upiScreenshot.length}${isPdf ? '&type=pdf' : ''}`,
+      };
+    }
+    return r;
+  }
+
+  private toLiteExpense(e: ExpenseRecord): ExpenseRecord {
+    if (typeof e.billPhoto === 'string' && e.billPhoto.startsWith('data:')) {
+      const isPdf = e.billPhoto.startsWith('data:application/pdf');
+      return {
+        ...e,
+        billPhoto: `/api/attachments/expense/${encodeURIComponent(e.id)}?v=${e.billPhoto.length}${isPdf ? '&type=pdf' : ''}`,
+      };
+    }
+    return e;
+  }
+
+  public getBootstrapSnapshot(options?: { includeAttendance?: boolean; recentAttendanceDays?: number }) {
     if (Date.now() - this.lastMaintenanceRunAt > 60000) {
       this.lastMaintenanceRunAt = Date.now();
       if (this.purgeOctober2026AppliedFeesAndSyncBalances()) {
@@ -1867,27 +1892,8 @@ export class SheetsDatabaseManager {
 
     // Serve base64 receipt & expense bill attachments via lightweight URLs so /api/bootstrap and mutation envelopes
     // stay well below serverless payload limits even as thousands of bills & screenshots accumulate permanently.
-    const liteReceipts = receipts.map(r => {
-      if (typeof r.upiScreenshot === 'string' && r.upiScreenshot.startsWith('data:')) {
-        const isPdf = r.upiScreenshot.startsWith('data:application/pdf');
-        return {
-          ...r,
-          upiScreenshot: `/api/attachments/receipt/${encodeURIComponent(r.id)}?v=${r.upiScreenshot.length}${isPdf ? '&type=pdf' : ''}`,
-        };
-      }
-      return r;
-    });
-
-    const liteExpenses = expenses.map(e => {
-      if (typeof e.billPhoto === 'string' && e.billPhoto.startsWith('data:')) {
-        const isPdf = e.billPhoto.startsWith('data:application/pdf');
-        return {
-          ...e,
-          billPhoto: `/api/attachments/expense/${encodeURIComponent(e.id)}?v=${e.billPhoto.length}${isPdf ? '&type=pdf' : ''}`,
-        };
-      }
-      return e;
-    });
+    const liteReceipts = receipts.map(r => this.toLiteReceipt(r));
+    const liteExpenses = expenses.map(e => this.toLiteExpense(e));
 
     const liteWarningLetters = this.getWarningLetters().map(w => {
       if (typeof w.acknowledgementSlip === 'string' && w.acknowledgementSlip.startsWith('data:')) {
@@ -1913,9 +1919,19 @@ export class SheetsDatabaseManager {
     });
 
     const includeAttendance = options?.includeAttendance !== false;
+    const recentDays =
+      includeAttendance && options?.recentAttendanceDays && options.recentAttendanceDays > 0
+        ? options.recentAttendanceDays
+        : 0;
 
     return {
-      ...(includeAttendance ? { attendance: this.getAllAttendance() } : {}),
+      ...(includeAttendance
+        ? {
+            attendance:
+              recentDays > 0 ? this.getRecentAttendance(recentDays) : this.getAllAttendance(),
+            ...(recentDays > 0 ? { attendanceIsPartial: true } : {}),
+          }
+        : {}),
       masters: {
         config: this.getSchoolConfig(),
         campuses: [...this.getCampuses()],
@@ -2315,15 +2331,15 @@ export class SheetsDatabaseManager {
       return { success: false, message: 'Google Sheets credentials are not configured.' };
     }
 
-    // Never allow an unhydrated container to overwrite Google Sheets with local/seed data
-    if (!this.hasHydratedFromSheets) {
-      await this.hydrateFromGoogleSheets(true);
-    }
-
-    // Union any remote permanent ledger rows written by other devices/containers before overwriting tabs
-    await this.mergeRemotePermanentTabsBeforeFlush(onlyTabs);
-
+    this.directRemoteFlushCount++;
     try {
+      // Never allow an unhydrated container to overwrite Google Sheets with local/seed data
+      if (!this.hasHydratedFromSheets) {
+        await this.hydrateFromGoogleSheets(true);
+      }
+
+      // Union any remote permanent ledger rows written by other devices/containers before overwriting tabs
+      await this.mergeRemotePermanentTabsBeforeFlush(onlyTabs);
       const dataPayload = [
         {
           range: 'School_Masters!A1',
@@ -3084,6 +3100,8 @@ export class SheetsDatabaseManager {
     } catch (err: any) {
       this.lastError = err.message;
       throw new Error(`Google Sheets Sync Error: ${err.message}`);
+    } finally {
+      this.directRemoteFlushCount = Math.max(0, this.directRemoteFlushCount - 1);
     }
   }
 
@@ -11438,6 +11456,10 @@ export class SheetsDatabaseManager {
     return list;
   }
 
+  public getLiteExpenses(vehicleNumber?: string, category?: string) {
+    return this.getExpenses(vehicleNumber, category).map(e => this.toLiteExpense(e));
+  }
+
   private resolveExpenseAccountHead(category: string): {
     debitAccountId: string;
     debitAccountCode: string;
@@ -11893,13 +11915,20 @@ export class SheetsDatabaseManager {
         this.recalculateAllLedgerBalances();
       }
 
-      await this.internalSyncToGoogleSheets(false, [
-        'Expenses_Fuel_Ledger',
-        'Chart_Of_Accounts',
-        'Journal_Vouchers',
-        'Vehicles_Master',
-        'Daily_Log_Book_24H',
-      ]);
+      try {
+        await Promise.race([
+          this.internalSyncToGoogleSheets(true, [
+            'Expenses_Fuel_Ledger',
+            'Chart_Of_Accounts',
+            'Journal_Vouchers',
+            'Vehicles_Master',
+            'Daily_Log_Book_24H',
+          ]),
+          new Promise<void>(resolve => setTimeout(resolve, 4000)),
+        ]);
+      } catch {
+        // Non-fatal: local snapshot saved
+      }
       return record;
     });
   }
@@ -12056,14 +12085,21 @@ export class SheetsDatabaseManager {
         this.syncVehicleCurrentOdometer(updated.vehicleNumber, updated.vehicleId);
       }
 
-      await this.internalSyncToGoogleSheets(false, [
-        'Expenses_Fuel_Ledger',
-        'Chart_Of_Accounts',
-        'Journal_Vouchers',
-        'Vehicles_Master',
-        'Daily_Log_Book_24H',
-        'School_Masters',
-      ]);
+      try {
+        await Promise.race([
+          this.internalSyncToGoogleSheets(true, [
+            'Expenses_Fuel_Ledger',
+            'Chart_Of_Accounts',
+            'Journal_Vouchers',
+            'Vehicles_Master',
+            'Daily_Log_Book_24H',
+            'School_Masters',
+          ]),
+          new Promise<void>(resolve => setTimeout(resolve, 4000)),
+        ]);
+      } catch {
+        // Non-fatal: local snapshot saved
+      }
       return updated;
     });
   }
@@ -12230,14 +12266,21 @@ export class SheetsDatabaseManager {
         this.syncVehicleCurrentOdometer(record.vehicleNumber, record.vehicleId);
       }
 
-      await this.internalSyncToGoogleSheets(false, [
-        'Expenses_Fuel_Ledger',
-        'Chart_Of_Accounts',
-        'Journal_Vouchers',
-        'Vehicles_Master',
-        'Daily_Log_Book_24H',
-        'School_Masters',
-      ]);
+      try {
+        await Promise.race([
+          this.internalSyncToGoogleSheets(true, [
+            'Expenses_Fuel_Ledger',
+            'Chart_Of_Accounts',
+            'Journal_Vouchers',
+            'Vehicles_Master',
+            'Daily_Log_Book_24H',
+            'School_Masters',
+          ]),
+          new Promise<void>(resolve => setTimeout(resolve, 4000)),
+        ]);
+      } catch {
+        // Non-fatal: local snapshot saved
+      }
       return record;
     });
   }
@@ -12265,14 +12308,21 @@ export class SheetsDatabaseManager {
       }
       this.recalculateAllLedgerBalances();
 
-      await this.internalSyncToGoogleSheets(false, [
-        'Expenses_Fuel_Ledger',
-        'Chart_Of_Accounts',
-        'Journal_Vouchers',
-        'Vehicles_Master',
-        'Daily_Log_Book_24H',
-        'School_Masters',
-      ]);
+      try {
+        await Promise.race([
+          this.internalSyncToGoogleSheets(true, [
+            'Expenses_Fuel_Ledger',
+            'Chart_Of_Accounts',
+            'Journal_Vouchers',
+            'Vehicles_Master',
+            'Daily_Log_Book_24H',
+            'School_Masters',
+          ]),
+          new Promise<void>(resolve => setTimeout(resolve, 4000)),
+        ]);
+      } catch {
+        // Non-fatal: local snapshot saved
+      }
       return { success: true };
     });
   }
@@ -12757,6 +12807,7 @@ export class SheetsDatabaseManager {
     return this.invoices;
   }
   public getReceipts() { return this.receipts; }
+  public getLiteReceipts() { return this.receipts.map(r => this.toLiteReceipt(r)); }
   public getFollowUps() { return this.followUps; }
   public getWarningLetters() { return this.warningLetters; }
 
@@ -13642,6 +13693,10 @@ export class SheetsDatabaseManager {
   }
   public getAllAttendance() {
     return this.attendance;
+  }
+  public getRecentAttendance(days = 3) {
+    const cutoff = new Date(Date.now() - days * 86400000).toISOString().split('T')[0];
+    return this.attendance.filter(a => String(a.date || '') >= cutoff);
   }
 
   private applySingleAttendanceObservationInternal(

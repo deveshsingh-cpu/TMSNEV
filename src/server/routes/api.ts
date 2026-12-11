@@ -159,7 +159,7 @@ apiRouter.post('/sheets/credentials', async (req: Request, res: Response) => {
 });
 
 // Unified Single-Request Bootstrap (Prevents multi-instance serverless race conditions)
-apiRouter.get('/bootstrap', async (_req: Request, res: Response) => {
+apiRouter.get('/bootstrap', async (req: Request, res: Response) => {
   try {
     if (!sheetsDb.hasHydrated()) {
       await sheetsDb.ensureInitialized(true);
@@ -170,7 +170,10 @@ apiRouter.get('/bootstrap', async (_req: Request, res: Response) => {
       });
       return;
     }
-    res.json(sheetsDb.getBootstrapSnapshot());
+    const isLite = req.query.lite === '1';
+    res.json(
+      sheetsDb.getBootstrapSnapshot(isLite ? { recentAttendanceDays: 3 } : undefined)
+    );
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }
@@ -716,7 +719,7 @@ apiRouter.post('/odometer', async (req: Request, res: Response) => {
 // 7. Expenses & Ledgers
 apiRouter.get('/expenses', (req: Request, res: Response) => {
   const { vehicleNumber, category } = req.query as { vehicleNumber?: string; category?: string };
-  res.json(sheetsDb.getExpenses(vehicleNumber, category));
+  res.json(sheetsDb.getLiteExpenses(vehicleNumber, category));
 });
 apiRouter.post('/expenses', async (req: Request, res: Response) => {
   try {
@@ -1148,7 +1151,7 @@ apiRouter.post('/billing/run', async (req: Request, res: Response) => {
   }
 });
 apiRouter.get('/receipts', (_req: Request, res: Response) => {
-  res.json(sheetsDb.getReceipts());
+  res.json(sheetsDb.getLiteReceipts());
 });
 apiRouter.post('/receipts', async (req: Request, res: Response) => {
   try {

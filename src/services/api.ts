@@ -77,12 +77,29 @@ export function saveCachedBootstrap(boot: any) {
   if (boot?.status?.isConfigured && boot?.status?.hasHydrated === false) {
     return;
   }
+  let toStore: any = boot;
+  if (boot.__fromCache || boot.attendanceIsPartial) {
+    const clean = { ...boot };
+    delete clean.__fromCache;
+    delete clean.attendanceIsPartial;
+    if (boot.attendanceIsPartial && Array.isArray(boot.attendance)) {
+      const prev = getCachedBootstrap();
+      if (Array.isArray(prev?.attendance) && prev.attendance.length > 0) {
+        const byId = new Map(prev.attendance.map((r: any) => [r.id, r]));
+        for (const r of boot.attendance) {
+          byId.set(r.id, r);
+        }
+        clean.attendance = Array.from(byId.values());
+      }
+    }
+    toStore = clean;
+  }
   try {
-    localStorage.setItem(BOOTSTRAP_CACHE_KEY, JSON.stringify(boot));
+    localStorage.setItem(BOOTSTRAP_CACHE_KEY, JSON.stringify(toStore));
   } catch {
     // If quota exceeded due to large attachments, store a lightweight copy without base64 blobs
     try {
-      const lite = JSON.stringify(boot, (_k, v) =>
+      const lite = JSON.stringify(toStore, (_k, v) =>
         typeof v === 'string' && v.length > 2000 && v.startsWith('data:') ? '' : v
       );
       localStorage.setItem(BOOTSTRAP_CACHE_KEY, lite);
@@ -243,15 +260,18 @@ async function parseApiJson(res: Response, fallbackError: string) {
 
 export const api = {
   // Unified Single-Request Bootstrap with timeout and fast fallback
-  getBootstrap: async (fresh = true): Promise<any> => {
+  getBootstrap: async (fresh = true, lite = true): Promise<any> => {
     const fetchWithTimeout = async (isFresh: boolean, timeoutMs: number) => {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
       try {
-        const res = await fetch(`/api/bootstrap?fresh=${isFresh ? '1' : '0'}&_t=${Date.now()}`, {
-          cache: 'no-store',
-          signal: controller.signal,
-        });
+        const res = await fetch(
+          `/api/bootstrap?fresh=${isFresh ? '1' : '0'}&lite=${lite ? '1' : '0'}&_t=${Date.now()}`,
+          {
+            cache: 'no-store',
+            signal: controller.signal,
+          }
+        );
         const boot = await parseApiJson(res, 'Failed to load application data');
         saveCachedBootstrap(boot);
         return boot;
@@ -271,7 +291,7 @@ export const api = {
       }
       const cached = getCachedBootstrap();
       if (cached) {
-        return cached;
+        return { ...cached, __fromCache: true };
       }
       throw firstErr;
     }
@@ -819,12 +839,19 @@ export const api = {
   },
 
   // Expenses & Fuel
-  getExpenses: async (params?: { vehicleNumber?: string; category?: string }): Promise<ExpenseRecord[]> => {
+  getExpenses: async (params?: { vehicleNumber?: string; category?: string; fresh?: boolean }): Promise<ExpenseRecord[]> => {
     const sp = new URLSearchParams();
     if (params?.vehicleNumber) sp.set('vehicleNumber', params.vehicleNumber);
     if (params?.category) sp.set('category', params.category);
-    const res = await fetch(`/api/expenses?${sp.toString()}`);
-    return res.json();
+    if (params?.fresh) {
+      sp.set('fresh', '1');
+      sp.set('_t', String(Date.now()));
+    }
+    const qs = sp.toString();
+    const res = await fetch(qs ? `/api/expenses?${qs}` : '/api/expenses', {
+      cache: 'no-store',
+    });
+    return parseApiJson(res, 'Failed to fetch expenses');
   },
   addExpense: async (data: Omit<ExpenseRecord, 'id' | 'expenseNo'>): Promise<ExpenseRecord> => {
     const res = await fetch('/api/expenses', {

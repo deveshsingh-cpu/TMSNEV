@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { 
   IndianRupee, Plus, Search, Calendar, Tag, X, Upload, Eye, Trash2, Lock, Check, Ban, ShieldCheck, Pencil,
-  ScanText, Loader2, CheckCircle2, AlertTriangle
+  ScanText, Loader2, CheckCircle2, AlertTriangle, RefreshCw
 } from 'lucide-react';
 import { ExpenseRecord, ExpenseHead, Vehicle, Route, Student, SchoolConfig, FuelBillExtractionResult } from '../../types/index.js';
 import { api } from '../../services/api.js';
@@ -43,6 +43,8 @@ interface ExpensesViewProps {
   onDeleteExpense?: (id: string) => Promise<void>;
   onSaveExpenseHead: (data: { id?: string; name: string; category?: string; requiresApproval?: boolean }) => Promise<ExpenseHead>;
   onDeleteExpenseHead: (id: string) => Promise<void>;
+  onRefreshExpenses?: () => Promise<void>;
+  isRefreshingExpenses?: boolean;
 }
 
 export const ExpensesView: React.FC<ExpensesViewProps> = ({
@@ -64,6 +66,8 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
   onDeleteExpense,
   onSaveExpenseHead,
   onDeleteExpenseHead,
+  onRefreshExpenses,
+  isRefreshingExpenses = false,
 }) => {
   const expenseHeads = React.useMemo(() => {
     const getBucket = (h: ExpenseHead) => {
@@ -860,6 +864,19 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
                   { header: 'Amount (INR)', accessor: (e) => e.amount },
                 ]}
               />
+
+              {onRefreshExpenses && (
+                <button
+                  type="button"
+                  disabled={isRefreshingExpenses}
+                  onClick={() => onRefreshExpenses()}
+                  className="flex items-center gap-1.5 px-3 py-2 bg-slate-100 hover:bg-slate-200 disabled:opacity-60 text-slate-800 font-bold text-xs rounded-xl border border-slate-200 transition-colors cursor-pointer whitespace-nowrap"
+                  title="Fetch latest expenses from server"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${isRefreshingExpenses ? 'animate-spin text-indigo-600' : ''}`} />
+                  <span>{isRefreshingExpenses ? 'Syncing...' : 'Refresh'}</span>
+                </button>
+              )}
             </>
           )}
 

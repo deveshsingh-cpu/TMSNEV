@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { Sidebar, NavItemKey } from './components/Sidebar.js';
 import { DashboardView } from './components/views/DashboardView.js';
 import { MastersView } from './components/views/MastersView.js';
@@ -141,6 +141,11 @@ export function App() {
   const [unauthScreen, setUnauthScreen] = useState<'public_website' | 'transport_login'>('public_website');
   const [loading, setLoading] = useState<boolean>(() => !getCachedBootstrap());
   const [error, setError] = useState<string | null>(null);
+  const [isShowingOfflineCache, setIsShowingOfflineCache] = useState<boolean>(false);
+  const [isRefreshingExpenses, setIsRefreshingExpenses] = useState<boolean>(false);
+  const lastLiveSyncAtRef = useRef<number>(0);
+  const syncInFlightRef = useRef<Promise<void> | null>(null);
+  const attendanceBackfilledRef = useRef<boolean>(false);
 
   // Android PWA / APK Installer State
   const [deferredPrompt, setDeferredPrompt] = useState<any>(() =>
@@ -450,11 +455,27 @@ export function App() {
       setAbsenteeCalls(boot?.absenteeCalls || []);
       setComplaints(boot?.complaints || []);
 
-      if (Array.isArray(boot?.attendance)) {
+      if (boot?.attendanceIsPartial && Array.isArray(boot?.attendance)) {
+        setAttendanceRecords((prev) => {
+          if (!prev || prev.length === 0) return boot.attendance;
+          const byId = new Map(prev.map((r) => [r.id, r]));
+          (boot.attendance as TripAttendanceRecord[]).forEach((r) => byId.set(r.id, r));
+          return Array.from(byId.values());
+        });
+      } else if (Array.isArray(boot?.attendance)) {
         setAttendanceRecords(boot.attendance);
       }
       if (tripsList && tripsList.length > 0) {
         setSelectedTripId((prev) => prev || tripsList[0].id);
+      }
+
+      if (boot.__startupCache) {
+        setIsShowingOfflineCache(false);
+      } else if (boot.__fromCache) {
+        setIsShowingOfflineCache(true);
+      } else {
+        lastLiveSyncAtRef.current = Date.now();
+        setIsShowingOfflineCache(false);
       }
     },
     []
@@ -465,28 +486,92 @@ export function App() {
     return () => subscribeToBootstrapUpdates(null);
   }, [applyBootstrapPayload]);
 
-  const loadAllData = useCallback(async () => {
-    // If state was already updated synchronously from a mutation envelope response within the last 4s,
-    // skip a second HTTP round-trip that could hit a stale serverless container.
-    if (getLastMutationBootstrapAt() > 0 && Date.now() - getLastMutationBootstrapAt() < 4000) {
-      setLoading(false);
-      return;
-    }
+  const scheduleAttendanceBackfill = useCallback(() => {
+    if (attendanceBackfilledRef.current) return;
+    attendanceBackfilledRef.current = true;
+    setTimeout(() => {
+      api
+        .getAllAttendance()
+        .then((allAtt) => {
+          if (Array.isArray(allAtt) && allAtt.length > 0) {
+            setAttendanceRecords(allAtt);
+            patchCachedBootstrap((b) => {
+              b.attendance = allAtt;
+            });
+          }
+        })
+        .catch(() => {
+          attendanceBackfilledRef.current = false;
+        });
+    }, 1500);
+  }, []);
+
+  const loadAllData = useCallback(
+    async (forceSync = false) => {
+      // If state was already updated synchronously from a mutation envelope response within the last 4s,
+      // skip a second HTTP round-trip that could hit a stale serverless container.
+      if (!forceSync && getLastMutationBootstrapAt() > 0 && Date.now() - getLastMutationBootstrapAt() < 4000) {
+        setLoading(false);
+        return;
+      }
+      if (syncInFlightRef.current) {
+        return syncInFlightRef.current;
+      }
+      const work = (async () => {
+        try {
+          setError(null);
+          const boot = await api.getBootstrap(true, true);
+          if (boot?.__fromCache) {
+            setIsShowingOfflineCache(true);
+            if (students.length === 0 && expenses.length === 0) {
+              applyBootstrapPayload(boot);
+            }
+          } else {
+            applyBootstrapPayload(boot);
+            if (boot?.attendanceIsPartial) {
+              scheduleAttendanceBackfill();
+            }
+          }
+        } catch (err: any) {
+          setError(err.message || 'Failed to load application data');
+        } finally {
+          setLoading(false);
+        }
+      })();
+      syncInFlightRef.current = work;
+      try {
+        await work;
+      } finally {
+        syncInFlightRef.current = null;
+      }
+    },
+    [applyBootstrapPayload, scheduleAttendanceBackfill, students.length, expenses.length]
+  );
+
+  const refreshExpensesQuick = useCallback(async () => {
+    setIsRefreshingExpenses(true);
     try {
-      setError(null);
-      const boot = await api.getBootstrap(true);
-      applyBootstrapPayload(boot);
-    } catch (err: any) {
-      setError(err.message || 'Failed to load application data');
+      const freshExpenses = await api.getExpenses({ fresh: true });
+      if (Array.isArray(freshExpenses)) {
+        setExpenses(freshExpenses);
+        patchCachedBootstrap((b) => {
+          b.expenses = freshExpenses;
+        });
+        lastLiveSyncAtRef.current = Date.now();
+        setIsShowingOfflineCache(false);
+      }
+      await loadAllData(true);
+    } catch {
+      await loadAllData(true);
     } finally {
-      setLoading(false);
+      setIsRefreshingExpenses(false);
     }
-  }, [applyBootstrapPayload]);
+  }, [loadAllData]);
 
   useEffect(() => {
     const cached = getCachedBootstrap();
     if (cached) {
-      applyBootstrapPayload(cached);
+      applyBootstrapPayload({ ...cached, __startupCache: true });
       setLoading(false);
     }
     loadAllData();
@@ -496,6 +581,37 @@ export function App() {
     }, 3500);
     return () => clearTimeout(maxLoadingTimer);
   }, [loadAllData, applyBootstrapPayload]);
+
+  // Auto-refresh live records when returning to the app/tab or periodically while active
+  useEffect(() => {
+    if (!currentUser) return;
+    const syncIfStale = () => {
+      if (document.visibilityState !== 'visible') return;
+      if (Date.now() - lastLiveSyncAtRef.current < 15000) return;
+      if (activeNav === 'expenses') {
+        refreshExpensesQuick().catch(() => {});
+      } else {
+        loadAllData(true).catch(() => {});
+      }
+    };
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        syncIfStale();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('focus', syncIfStale);
+    const interval = setInterval(() => {
+      if (document.visibilityState === 'visible' && Date.now() - lastLiveSyncAtRef.current >= 55000) {
+        loadAllData(true).catch(() => {});
+      }
+    }, 60000);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('focus', syncIfStale);
+      clearInterval(interval);
+    };
+  }, [currentUser, activeNav, loadAllData, refreshExpensesQuick]);
 
   const handleSelectTrip = (tripId: string) => {
     setSelectedTripId(tripId);
@@ -677,6 +793,19 @@ export function App() {
 
     setActiveNav(normalizedKey);
     setActiveSubTab(targetSubTab);
+
+    if (Date.now() - lastLiveSyncAtRef.current > 15000) {
+      if (normalizedKey === 'expenses') {
+        refreshExpensesQuick().catch(() => {});
+      } else if (
+        normalizedKey === 'accounts' ||
+        normalizedKey === 'fees' ||
+        normalizedKey === 'dashboard' ||
+        normalizedKey === 'operations'
+      ) {
+        loadAllData(true).catch(() => {});
+      }
+    }
   };
 
   const handleOpenMemberProfileFromAnywhere = (memberId: string, initialTab?: string) => {
@@ -2267,6 +2396,27 @@ export function App() {
             </div>
           )}
 
+          {isShowingOfflineCache && !loading && (
+            <div className="mb-4 px-4 py-2.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 flex flex-wrap items-center justify-between gap-2 text-xs print:hidden">
+              <div className="flex items-center gap-2 font-medium">
+                <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+                <span>
+                  Showing saved offline data because the network connection timed out. Recent entries from other devices may not be visible yet.
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() =>
+                  activeNav === 'expenses' ? refreshExpensesQuick() : loadAllData(true)
+                }
+                className="px-3 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold cursor-pointer flex items-center gap-1.5"
+              >
+                <RefreshCw className="w-3 h-3" />
+                <span>Retry Live Sync</span>
+              </button>
+            </div>
+          )}
+
           {loading ? (
             <div className="py-24 flex flex-col items-center justify-center gap-3 text-slate-500">
               <RefreshCw className="w-7 h-7 animate-spin text-amber-500" />
@@ -2613,6 +2763,8 @@ export function App() {
                   onUpdateExpense={isPrincipal ? undefined : handleUpdateExpense}
                   onUpdateExpenseApproval={isPrincipal ? undefined : handleUpdateExpenseApproval}
                   onDeleteExpense={isPrincipal ? undefined : handleDeleteExpense}
+                  onRefreshExpenses={refreshExpensesQuick}
+                  isRefreshingExpenses={isRefreshingExpenses}
                 />
               )}
 
