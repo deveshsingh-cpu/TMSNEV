@@ -442,6 +442,8 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
   const [selectedStudentId, setSelectedStudentId] = useState<string>(
     scopedStudents[0]?.id || students[0]?.id || ''
   );
+  const [ledgerMemberSearch, setLedgerMemberSearch] = useState<string>('');
+  const [isLedgerMemberDropdownOpen, setIsLedgerMemberDropdownOpen] = useState<boolean>(false);
   const [incomeCampus, setIncomeCampus] = useState<ResolvedCampus>(
     lockedCampus || (selectedCampus === 'Jr' ? 'Jr' : 'Sr')
   );
@@ -1554,6 +1556,32 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
   // ============================================================================
   // 3. STUDENT FEE LEDGER COMPUTATION (Scoped to Campus)
   // ============================================================================
+  const filteredLedgerMembers = React.useMemo(() => {
+    const q = ledgerMemberSearch.trim().toLowerCase();
+    if (!q) return scopedStudents;
+    return scopedStudents.filter((s) => {
+      const hay = [
+        s.name,
+        s.admissionNo,
+        s.fatherName,
+        s.mobile,
+        s.phone,
+        s.emergencyContact,
+        s.class,
+        s.section,
+        `${s.class}-${s.section}`,
+        s.routeCode,
+        s.villageName,
+        s.morningStopName,
+        s.pickupDropStopName,
+      ]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase();
+      return hay.includes(q);
+    });
+  }, [scopedStudents, ledgerMemberSearch]);
+
   const selectedStudent = scopedStudents.find(s => s.id === selectedStudentId) || scopedStudents[0];
   const studentInvoices = scopedInvoices.filter(i => i.studentId === selectedStudent?.id);
   const studentReceipts = scopedReceipts.filter(r => r.studentId === selectedStudent?.id);
@@ -2815,23 +2843,49 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
           {activeTab === 'student_ledger' && (
             <>
               <FilterPopover
-                activeCount={selectedStudentId ? 1 : 0}
-                onReset={() => setSelectedStudentId(scopedStudents[0]?.id || '')}
+                activeCount={(selectedStudentId ? 1 : 0) + (ledgerMemberSearch.trim() ? 1 : 0)}
+                onReset={() => {
+                  setLedgerMemberSearch('');
+                  setSelectedStudentId(scopedStudents[0]?.id || '');
+                }}
               >
-                <div>
-                  <label className="block text-[11px] font-bold text-slate-600 uppercase mb-1">
-                    Select Member ({formatCampusLabel(selectedCampus)})
+                <div className="space-y-2">
+                  <label className="block text-[11px] font-bold text-slate-600 uppercase">
+                    Search &amp; Select Member ({formatCampusLabel(selectedCampus)})
                   </label>
+                  <div className="relative">
+                    <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2.5 pointer-events-none" />
+                    <input
+                      type="text"
+                      value={ledgerMemberSearch}
+                      onChange={(e) => setLedgerMemberSearch(e.target.value)}
+                      placeholder="Type Name, Adm No, Phone..."
+                      className="w-full pl-8 pr-7 py-1.5 border border-slate-200 rounded-xl text-xs bg-white text-slate-900 focus:outline-hidden focus:ring-2 focus:ring-indigo-400"
+                    />
+                    {ledgerMemberSearch && (
+                      <button
+                        type="button"
+                        onClick={() => setLedgerMemberSearch('')}
+                        className="absolute right-2 top-1.5 text-slate-400 hover:text-slate-600 text-xs font-bold cursor-pointer"
+                      >
+                        ✕
+                      </button>
+                    )}
+                  </div>
                   <select
                     value={selectedStudentId}
                     onChange={(e) => setSelectedStudentId(e.target.value)}
                     className="w-full p-2 border border-slate-200 rounded-xl text-xs font-semibold bg-slate-50 text-slate-900"
                   >
-                    {scopedStudents.map((s) => (
-                      <option key={s.id} value={s.id}>
-                        {s.name} ({s.admissionNo}) — Class {s.class}-{s.section}
-                      </option>
-                    ))}
+                    {filteredLedgerMembers.length === 0 ? (
+                      <option value="">No member matches "{ledgerMemberSearch}"</option>
+                    ) : (
+                      filteredLedgerMembers.map((s) => (
+                        <option key={s.id} value={s.id}>
+                          {s.name} ({s.admissionNo}) — Class {s.class}-{s.section}
+                        </option>
+                      ))
+                    )}
                   </select>
                 </div>
               </FilterPopover>
@@ -4135,22 +4189,135 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
       {/* Tab 5: Student Fee Ledgers */}
       {activeTab === 'student_ledger' && (
         <div className="space-y-5">
-          <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-2xs flex flex-wrap items-center justify-between gap-4">
-            <div className="w-full sm:w-96">
-              <label className="block text-slate-500 text-[11px] font-bold uppercase tracking-wider mb-1">
+          <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-2xs flex flex-wrap items-start justify-between gap-4">
+            <div className="w-full lg:flex-1 lg:max-w-xl relative">
+              <label className="block text-slate-500 text-[11px] font-bold uppercase tracking-wider mb-1.5">
                 Search &amp; Select Member ({formatCampusLabel(selectedCampus)} — {scopedStudents.length} Members)
               </label>
-              <select
-                value={selectedStudentId}
-                onChange={(e) => setSelectedStudentId(e.target.value)}
-                className="w-full p-2 border border-slate-300 rounded-xl text-xs font-medium bg-slate-50 text-slate-900"
-              >
-                {scopedStudents.map(s => (
-                  <option key={s.id} value={s.id}>
-                    {s.name} ({s.admissionNo}) — Class {s.class}-{s.section} — {s.transportStatus}
-                  </option>
-                ))}
-              </select>
+              <div className="relative">
+                <Search className="w-4 h-4 text-slate-500 absolute left-3 top-2.5 pointer-events-none" />
+                <input
+                  type="text"
+                  value={ledgerMemberSearch}
+                  onFocus={() => setIsLedgerMemberDropdownOpen(true)}
+                  onChange={(e) => {
+                    setLedgerMemberSearch(e.target.value);
+                    setIsLedgerMemberDropdownOpen(true);
+                  }}
+                  placeholder={
+                    selectedStudent
+                      ? `${selectedStudent.name} (${selectedStudent.admissionNo}) — Class ${selectedStudent.class}-${selectedStudent.section}  [Type Name, Adm No or Phone]`
+                      : 'Type Member Name, Adm No, Father, Stop or Phone...'
+                  }
+                  className="w-full pl-9 pr-28 py-2 border border-slate-300 rounded-xl text-xs font-semibold bg-slate-50 text-slate-900 placeholder:text-slate-700 focus:bg-white focus:placeholder:text-slate-400 focus:outline-hidden focus:ring-2 focus:ring-amber-400"
+                />
+                <div className="absolute right-1.5 top-1 flex items-center gap-1">
+                  {ledgerMemberSearch && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setLedgerMemberSearch('');
+                        setIsLedgerMemberDropdownOpen(true);
+                      }}
+                      className="px-2 py-1 rounded-lg bg-slate-200 hover:bg-slate-300 text-slate-700 text-[10px] font-bold cursor-pointer"
+                    >
+                      Clear
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setIsLedgerMemberDropdownOpen((prev) => !prev)}
+                    className="px-2.5 py-1 rounded-lg bg-slate-900 text-amber-400 hover:bg-slate-800 text-[10px] font-bold cursor-pointer"
+                  >
+                    {isLedgerMemberDropdownOpen ? 'Hide ▲' : 'List ▼'}
+                  </button>
+                </div>
+              </div>
+
+              {(isLedgerMemberDropdownOpen || ledgerMemberSearch.trim().length > 0) && (
+                <div className="border border-slate-300 rounded-xl bg-white shadow-xl overflow-hidden mt-1.5 z-20 relative">
+                  <div className="bg-slate-900 text-white px-3 py-1.5 flex items-center justify-between text-[10px] font-bold uppercase tracking-wider">
+                    <span>
+                      {ledgerMemberSearch.trim()
+                        ? `Matching Members (${filteredLedgerMembers.length})`
+                        : `All Members (${filteredLedgerMembers.length}) — Type to filter`}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setIsLedgerMemberDropdownOpen(false)}
+                      className="text-slate-300 hover:text-white cursor-pointer"
+                    >
+                      Close ✕
+                    </button>
+                  </div>
+                  <div className="max-h-64 overflow-y-auto divide-y divide-slate-100">
+                    {filteredLedgerMembers.length === 0 ? (
+                      <div className="p-4 text-center text-xs text-slate-500 font-semibold">
+                        No member matches "{ledgerMemberSearch}". Try Admission No, Name, Father Name, Stop, or Phone.
+                      </div>
+                    ) : (
+                      <>
+                        {filteredLedgerMembers.slice(0, 60).map((s) => {
+                          const isSelected = selectedStudent?.id === s.id;
+                          return (
+                            <button
+                              key={s.id}
+                              type="button"
+                              onClick={() => {
+                                setSelectedStudentId(s.id);
+                                setLedgerMemberSearch('');
+                                setIsLedgerMemberDropdownOpen(false);
+                              }}
+                              className={`w-full px-3.5 py-2.5 text-left transition-colors cursor-pointer flex items-center justify-between gap-2 ${
+                                isSelected
+                                  ? 'bg-amber-50 border-l-4 border-l-amber-500'
+                                  : 'hover:bg-slate-50'
+                              }`}
+                            >
+                              <div className="min-w-0 space-y-0.5">
+                                <div className="flex items-center gap-2 flex-wrap">
+                                  <span className="font-bold text-slate-900 text-xs">{s.name}</span>
+                                  <span className="px-1.5 py-0.5 rounded bg-slate-100 font-mono text-[10px] font-bold text-indigo-700">
+                                    {s.admissionNo}
+                                  </span>
+                                  <span className="text-[11px] text-slate-600 font-semibold">
+                                    Class {s.class}-{s.section}
+                                  </span>
+                                  {s.transportStatus === 'Left' && (
+                                    <span className="px-1.5 py-0.5 rounded bg-rose-100 text-rose-800 text-[10px] font-bold">
+                                      Left
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="text-[10px] text-slate-500 truncate">
+                                  Father: <strong className="text-slate-700">{s.fatherName || '—'}</strong> • Mob:{' '}
+                                  <strong className="font-mono text-slate-700">{s.mobile || s.emergencyContact || '—'}</strong> •{' '}
+                                  {s.routeCode || '—'} ({s.morningStopName || s.pickupDropStopName || '—'})
+                                </div>
+                              </div>
+                              <div className="text-right shrink-0">
+                                <span
+                                  className={`font-mono text-xs font-bold ${
+                                    (s.balanceDue || 0) > 0 ? 'text-rose-600' : 'text-emerald-600'
+                                  }`}
+                                >
+                                  ₹{(s.balanceDue || 0).toLocaleString('en-IN')}
+                                </span>
+                                <span className="block text-[9px] text-slate-400">Due</span>
+                              </div>
+                            </button>
+                          );
+                        })}
+                        {filteredLedgerMembers.length > 60 && (
+                          <div className="px-3 py-2 text-center text-[11px] font-semibold text-slate-500 bg-slate-50">
+                            Showing first 60 of {filteredLedgerMembers.length} members — type name or ID above to narrow results.
+                          </div>
+                        )}
+                      </>
+                    )}
+                  </div>
+                </div>
+              )}
             </div>
 
             {selectedStudent && (

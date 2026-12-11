@@ -1142,6 +1142,84 @@ export class SheetsDatabaseManager {
     return out;
   }
 
+  private mergeReceiptsSafely(
+    primaryList: FeeReceipt[],
+    secondaryList: FeeReceipt[],
+    prependNewSecondary = false
+  ): FeeReceipt[] {
+    const out: FeeReceipt[] = [];
+    const seenIds = new Set<string>();
+    const seenFingerprints = new Set<string>();
+    const usedReceiptNos = new Set<string>();
+
+    const makeFingerprint = (r: FeeReceipt) =>
+      `${String(r.receiptNo || '').trim()}|${String(r.studentId || '').trim()}|${String(r.date || '').trim()}|${Number(r.amount) || 0}`;
+
+    const pushReceipt = (item: FeeReceipt, reassignOnNoCollision: boolean, unshiftItem = false) => {
+      if (!item || !item.id) return;
+      const cleanId = String(item.id).trim();
+      const cleanNo = String(item.receiptNo || '').trim();
+      if (!cleanId || this.explicitlyDeletedIds.has(cleanId)) return;
+      if (cleanNo && this.explicitlyDeletedIds.has(cleanNo)) return;
+      if (seenIds.has(cleanId)) {
+        // Preserve real local data: attachment if primary only had placeholder
+        if (
+          typeof item.upiScreenshot === 'string' &&
+          item.upiScreenshot.startsWith('data:')
+        ) {
+          const existing = out.find(r => String(r.id).trim() === cleanId);
+          if (existing && (!existing.upiScreenshot || existing.upiScreenshot === '[ATTACHMENT_STORED]')) {
+            existing.upiScreenshot = item.upiScreenshot;
+          }
+        }
+        return;
+      }
+      const fp = makeFingerprint(item);
+      if (cleanNo && seenFingerprints.has(fp)) return;
+
+      let finalItem = item;
+      if (cleanNo && usedReceiptNos.has(cleanNo)) {
+        if (reassignOnNoCollision) {
+          const ymPrefix = cleanNo.slice(0, 9).startsWith('REC-')
+            ? cleanNo.slice(0, 9)
+            : `REC-${String(item.date || new Date().toISOString().split('T')[0]).slice(2, 7).replace('-', '')}-`;
+          let seq = 1;
+          for (const existingNo of usedReceiptNos) {
+            if (existingNo.startsWith(ymPrefix)) {
+              const parsed = parseInt(existingNo.slice(ymPrefix.length), 10);
+              if (!isNaN(parsed) && parsed >= seq) seq = parsed + 1;
+            }
+          }
+          let candidate = `${ymPrefix}${seq.toString().padStart(4, '0')}`;
+          while (usedReceiptNos.has(candidate) || this.explicitlyDeletedIds.has(candidate)) {
+            seq++;
+            candidate = `${ymPrefix}${seq.toString().padStart(4, '0')}`;
+          }
+          finalItem = { ...item, receiptNo: candidate };
+        }
+      }
+
+      seenIds.add(cleanId);
+      seenFingerprints.add(makeFingerprint(finalItem));
+      if (finalItem.receiptNo) usedReceiptNos.add(String(finalItem.receiptNo).trim());
+      if (unshiftItem) {
+        const itemDate = String(finalItem.date || '');
+        const idx = out.findIndex(r => String(r.date || '') <= itemDate);
+        if (idx >= 0) {
+          out.splice(idx, 0, finalItem);
+        } else {
+          out.push(finalItem);
+        }
+      } else {
+        out.push(finalItem);
+      }
+    };
+
+    for (const item of primaryList) pushReceipt(item, false, false);
+    for (const item of secondaryList) pushReceipt(item, true, prependNewSecondary);
+    return out;
+  }
+
   private parseSystemUsersFromSheet(rows: any[][] | undefined | null): SystemUser[] {
     if (!Array.isArray(rows) || rows.length < 2) return [];
     const users: SystemUser[] = [];
@@ -1483,7 +1561,7 @@ export class SheetsDatabaseManager {
         }
         const parsedReceipts = this.parseReceiptsFromSheet(rawReceiptRows, prevAttachmentMap);
         this.receipts = keepRecentLocalLedgers
-          ? this.unionPermanentRecords(this.receipts, parsedReceipts, r => r.receiptNo)
+          ? this.mergeReceiptsSafely(parsedReceipts, this.receipts, true)
           : parsedReceipts.filter(
               r => !this.explicitlyDeletedIds.has(r.id) && !this.explicitlyDeletedIds.has(r.receiptNo)
             );
@@ -2128,7 +2206,14 @@ export class SheetsDatabaseManager {
         }
         const remoteReceipts = this.parseReceiptsFromSheet(remoteMap.get('Fee_Receipts'), prevAttachmentMap);
         const beforeCount = this.receipts.length;
-        this.receipts = this.unionPermanentRecords(this.receipts, remoteReceipts, r => r.receiptNo);
+        const localById = new Map(this.receipts.map(r => [String(r.id || '').trim(), r]));
+        const remoteWithLocalEdits = remoteReceipts.map(rr => {
+          const localMatch = localById.get(String(rr.id || '').trim());
+          return localMatch
+            ? { ...rr, ...localMatch, receiptNo: rr.receiptNo || localMatch.receiptNo }
+            : rr;
+        });
+        this.receipts = this.mergeReceiptsSafely(remoteWithLocalEdits, this.receipts, true);
         if (this.receipts.length !== beforeCount) {
           feesMerged = true;
         }
@@ -5192,7 +5277,11 @@ export class SheetsDatabaseManager {
             (Boolean(stAdmNorm) && normAdmHelper(r.admissionNo) === stAdmNorm)
         )
         .slice()
-        .reverse();
+        .sort((a, b) => {
+          const dateCmp = String(a.date || '').localeCompare(String(b.date || ''));
+          if (dateCmp !== 0) return dateCmp;
+          return String(a.id || '').localeCompare(String(b.id || ''));
+        });
 
       const existingPaidOnInvoices = studentInvoices.reduce(
         (sum, inv) => sum + Math.max(0, Number(inv.paidAmount) || 0),
@@ -10453,6 +10542,131 @@ export class SheetsDatabaseManager {
       }
     }
 
+    // One-time idempotent restoration of Anmol Kumar Dubey's (NEV1250/25, stu-jr37942-9) 12-11-2026 fee receipt (collided on REC-2611-0047 during sync)
+    if (
+      (this.isGoogleConfigured ? this.hasHydratedFromSheets : true) &&
+      !(this.config as any).restoredAnmolDubey261112LiveSynced
+    ) {
+      const anmolStu = this.students.find(
+        s =>
+          s.id === 'stu-jr37942-9' ||
+          String(s.admissionNo || '').trim().toUpperCase() === 'NEV1250/25'
+      );
+      if (anmolStu) {
+        const hasNovReceipt = this.receipts.some(
+          r =>
+            (r.studentId === anmolStu.id ||
+              String(r.admissionNo || '').trim().toUpperCase() === 'NEV1250/25') &&
+            (String(r.date || '').startsWith('2026-11') ||
+              String(r.feeBreakupDescription || '').includes('2026-11'))
+        );
+        if (!hasNovReceipt && !this.explicitlyDeletedIds.has('rec-1794458820001')) {
+          const usedRecNos = new Set(this.receipts.map(r => String(r.receiptNo || '').trim()));
+          let maxNovSeq = 0;
+          for (const rNo of usedRecNos) {
+            if (rNo.startsWith('REC-2611-')) {
+              const parsed = parseInt(rNo.slice('REC-2611-'.length), 10);
+              if (!isNaN(parsed) && parsed > maxNovSeq) maxNovSeq = parsed;
+            }
+          }
+          let seq = Math.max(195, maxNovSeq + 1);
+          let targetRecNo = `REC-2611-${seq.toString().padStart(4, '0')}`;
+          while (usedRecNos.has(targetRecNo) || this.explicitlyDeletedIds.has(targetRecNo)) {
+            seq++;
+            targetRecNo = `REC-2611-${seq.toString().padStart(4, '0')}`;
+          }
+
+          const novInv = this.invoices.find(
+            i =>
+              (i.studentId === anmolStu.id ||
+                String(i.admissionNo || '').trim().toUpperCase() === 'NEV1250/25') &&
+              i.month === '2026-11'
+          );
+          const feeAmt = novInv
+            ? Math.max(0, Number(novInv.netAmount ?? novInv.baseFee) || 575)
+            : Math.max(0, (Number(anmolStu.monthlyFee) || 575) - (Number(anmolStu.concessionAmount) || 0));
+
+          const restoredAnmolReceipt: FeeReceipt = {
+            id: 'rec-1794458820001',
+            receiptNo: targetRecNo,
+            date: '2026-11-12',
+            studentId: anmolStu.id,
+            admissionNo: anmolStu.admissionNo || 'NEV1250/25',
+            studentName: anmolStu.name || 'Anmol Kumar Dubey',
+            campus: 'Jr',
+            amount: feeAmt,
+            discountAmount: 0,
+            lateFine: 0,
+            lateFineAmount: 0,
+            lateFineWaiver: 100,
+            balanceDueBefore: feeAmt,
+            balanceDueAfter: 0,
+            feeBreakupDescription:
+              'Transport Fee (2026-11) (Late Fine ₹100 Discounted by Transport Assistant)',
+            advanceLiabilityAmount: 0,
+            paymentMode: 'Cash',
+            referenceNo: '',
+            receivedBy: 'Transport Assistant (Jr Campus)',
+            remarks:
+              'Transport Fee (2026-11) (Late Fine ₹100 Discounted by Transport Assistant) — Restored from printed receipt REC-2611-0047',
+          };
+
+          // Insert in chronological order (after Dec receipts, near Nov 12 receipts)
+          const insertIdx = this.receipts.findIndex(r => String(r.date || '') <= '2026-11-12');
+          if (insertIdx >= 0) {
+            this.receipts.splice(insertIdx, 0, restoredAnmolReceipt);
+          } else {
+            this.receipts.push(restoredAnmolReceipt);
+          }
+
+          if (novInv) {
+            novInv.paidAmount = novInv.netAmount;
+            novInv.balanceDue = 0;
+            novInv.status = 'Paid';
+          }
+
+          // Reconcile Anmol's December receipt (REC-2612-0321) running balances so ledger matches ₹0 balance
+          const decRec = this.receipts.find(
+            r =>
+              r.studentId === anmolStu.id &&
+              r.receiptNo === 'REC-2612-0321' &&
+              Number(r.balanceDueBefore) === 1150 &&
+              Number(r.balanceDueAfter) === 575
+          );
+          if (decRec) {
+            decRec.balanceDueBefore = 575;
+            decRec.balanceDueAfter = 0;
+          }
+
+          const anmolInvs = this.invoices.filter(i => i.studentId === anmolStu.id);
+          anmolStu.balanceDue =
+            anmolInvs.length > 0
+              ? anmolInvs
+                  .filter(i => i.status !== 'Paid')
+                  .reduce((sum, i) => sum + (Number(i.balanceDue) || 0), 0)
+              : 0;
+        }
+        (this.config as any).restoredAnmolDubey261112LiveSynced = true;
+        changed = true;
+      }
+    }
+
+    // One-time placement fix if rec-1794458820001 sits ahead of Dec receipts
+    const anmolRestoredIdx = this.receipts.findIndex(r => r.id === 'rec-1794458820001');
+    if (
+      anmolRestoredIdx >= 0 &&
+      this.receipts.some((r, i) => i > anmolRestoredIdx && String(r.date || '') > '2026-11-12')
+    ) {
+      const [moved] = this.receipts.splice(anmolRestoredIdx, 1);
+      const targetIdx = this.receipts.findIndex(r => String(r.date || '') <= '2026-11-12');
+      if (targetIdx >= 0) {
+        this.receipts.splice(targetIdx, 0, moved);
+      } else {
+        this.receipts.push(moved);
+      }
+      changed = true;
+    }
+
     if (this.purgeOctober2026AppliedFeesAndSyncBalances()) {
       changed = true;
     }
@@ -12718,19 +12932,53 @@ export class SheetsDatabaseManager {
         }
       }
 
-      // Collision-free sequential receipt number
-      const ymPrefix = `REC-${new Date().toISOString().slice(2, 7).replace('-', '')}-`;
-      const maxSeq = this.receipts.reduce((max, r) => {
-        const rNo = String(r.receiptNo || '');
+      // Collision-free sequential receipt number (check remote Fee_Receipts!B2:B if Google Sheets is active)
+      const ymSource = /^\d{4}-\d{2}/.test(receiptDate)
+        ? receiptDate
+        : new Date().toISOString().split('T')[0];
+      const ymPrefix = `REC-${ymSource.slice(2, 7).replace('-', '')}-`;
+      const knownReceiptNos = new Set<string>(
+        this.receipts.map(r => String(r.receiptNo || '').trim()).filter(Boolean)
+      );
+      if (this.isGoogleConfigured && this.sheetsClient && this.sheetId) {
+        try {
+          const remoteNosRes = await Promise.race([
+            this.sheetsClient.spreadsheets.values.get({
+              spreadsheetId: this.sheetId,
+              range: 'Fee_Receipts!B2:B',
+            }),
+            new Promise<null>((resolve) => setTimeout(() => resolve(null), 2000)),
+          ]);
+          const rows = (remoteNosRes as any)?.data?.values;
+          if (Array.isArray(rows)) {
+            for (const row of rows) {
+              const rNo = String(row?.[0] || '').trim();
+              if (rNo) knownReceiptNos.add(rNo);
+            }
+          }
+        } catch {
+          // Non-fatal: proceed with local receipt numbers
+        }
+      }
+      let maxSeq = 0;
+      for (const rNo of knownReceiptNos) {
         if (rNo.startsWith(ymPrefix)) {
           const num = parseInt(rNo.slice(ymPrefix.length), 10);
-          if (!isNaN(num) && num > max) return num;
+          if (!isNaN(num) && num > maxSeq) maxSeq = num;
         }
-        return max;
-      }, 0);
-      const receiptNo = `${ymPrefix}${Math.max(this.receipts.length + 1, maxSeq + 1)
-        .toString()
-        .padStart(4, '0')}`;
+      }
+      for (const delId of this.explicitlyDeletedIds) {
+        if (delId.startsWith(ymPrefix)) {
+          const num = parseInt(delId.slice(ymPrefix.length), 10);
+          if (!isNaN(num) && num > maxSeq) maxSeq = num;
+        }
+      }
+      let nextSeq = Math.max(this.receipts.length + 1, maxSeq + 1);
+      let receiptNo = `${ymPrefix}${nextSeq.toString().padStart(4, '0')}`;
+      while (knownReceiptNos.has(receiptNo) || this.explicitlyDeletedIds.has(receiptNo)) {
+        nextSeq++;
+        receiptNo = `${ymPrefix}${nextSeq.toString().padStart(4, '0')}`;
+      }
 
       const studentAllInvoices = this.invoices.filter(i => i.studentId === student.id);
       const balanceDueBefore =
@@ -12820,13 +13068,21 @@ export class SheetsDatabaseManager {
       if (debitAcc) debitAcc.balance += netPaid;
 
       this.receipts.unshift(receipt);
-      await this.internalSyncToGoogleSheets(false, [
+      const receiptTabs = [
         'Fee_Receipts',
         'Fee_Invoices',
         'Members_Transport',
         'Chart_Of_Accounts',
-      ]);
-      return receipt;
+      ];
+      try {
+        await Promise.race([
+          this.internalSyncToGoogleSheets(true, receiptTabs),
+          new Promise<void>((resolve) => setTimeout(resolve, 4000)),
+        ]);
+      } catch {
+        // Non-fatal: local snapshot is already saved and background flush can retry
+      }
+      return this.receipts.find(r => r.id === receipt.id) || receipt;
     });
   }
 
@@ -12919,7 +13175,11 @@ export class SheetsDatabaseManager {
                 (student.admissionNo && r.admissionNo === student.admissionNo)
             )
             .slice()
-            .reverse();
+            .sort((a, b) => {
+              const dateCmp = String(a.date || '').localeCompare(String(b.date || ''));
+              if (dateCmp !== 0) return dateCmp;
+              return String(a.id || '').localeCompare(String(b.id || ''));
+            });
 
           for (const rec of remainingReceipts) {
             const currentStudentDue = studentInvoices
