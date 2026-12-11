@@ -1757,7 +1757,6 @@ export class SheetsDatabaseManager {
   }
 
   public getCachedStatus(): SheetsConnectionStatus {
-    const isConnected = this.isGoogleConfigured && (this.lastConnectedState || this.hasHydratedFromSheets);
     const totalRecords =
       this.students.length +
       this.employees.length +
@@ -1802,6 +1801,7 @@ export class SheetsDatabaseManager {
       { title: 'System_Users', headersCount: 9, rowCount: this.systemUsers.length },
     ];
 
+    const isConnected = this.isGoogleConfigured && (this.lastConnectedState || this.hasHydratedFromSheets);
     return {
       isConfigured: this.isGoogleConfigured,
       isConnected,

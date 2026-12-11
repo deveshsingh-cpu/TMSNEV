@@ -38,7 +38,7 @@ export const SetupView: React.FC<SetupViewProps> = ({
       const res = await onProvisionSheets();
       setFeedback({
         type: 'success',
-        message: res?.message || 'Successfully provisioned all 28 ERP tabs and synced schema to Google Sheets.',
+        message: res?.message || 'Successfully provisioned all ERP tabs and synced schema to Google Sheets.',
       });
     } catch (err: any) {
       setFeedback({
@@ -57,7 +57,7 @@ export const SetupView: React.FC<SetupViewProps> = ({
       const res = await onSyncSheets();
       setFeedback({
         type: 'success',
-        message: res?.message || 'Successfully synchronized all 28 ERP tabs with Google Sheets.',
+        message: res?.message || 'Successfully synchronized all ERP tabs with Google Sheets.',
       });
     } catch (err: any) {
       setFeedback({
@@ -69,7 +69,7 @@ export const SetupView: React.FC<SetupViewProps> = ({
     }
   };
 
-  const sheetUrl = sheetsStatus?.sheetId
+  const sheetUrl = sheetsStatus?.sheetId && sheetsStatus.sheetId !== 'Not Set'
     ? `https://docs.google.com/spreadsheets/d/${sheetsStatus.sheetId}/edit`
     : null;
 
@@ -101,7 +101,7 @@ export const SetupView: React.FC<SetupViewProps> = ({
             className="px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs rounded-xl shadow-xs cursor-pointer flex items-center gap-1.5 disabled:opacity-60"
           >
             <Sliders className="w-3.5 h-3.5" />
-            <span>{isProvisioning ? 'Provisioning Tabs...' : 'Provision All 28 Tabs'}</span>
+            <span>{isProvisioning ? 'Provisioning Tabs...' : 'Provision All Tabs'}</span>
           </button>
           <button
             onClick={handleSync}
@@ -190,7 +190,7 @@ export const SetupView: React.FC<SetupViewProps> = ({
           <div className="bg-slate-50 p-3.5 rounded-xl border border-slate-200 space-y-1">
             <span className="text-slate-400 font-semibold text-[10px] uppercase">Active ERP Sheet Tabs</span>
             <div className="font-mono text-indigo-700 font-bold text-sm">
-              {sheetsStatus?.totalTabs || 28} Tabs Provisioned
+              {sheetsStatus?.totalTabs || 29} Tabs Provisioned
             </div>
             <p className="text-[10px] text-slate-500">
               {sheetsStatus?.cellUsageEstimate?.toLocaleString() || '0'} cells in active use.
