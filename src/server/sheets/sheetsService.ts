@@ -322,7 +322,9 @@ export class SheetsDatabaseManager {
           if (Array.isArray(parsed.attendance)) this.attendance = parsed.attendance;
           if (Array.isArray(parsed.odometerLogs)) this.odometerLogs = parsed.odometerLogs;
           if (Array.isArray(parsed.expenseHeads)) this.expenseHeads = parsed.expenseHeads;
-          if (Array.isArray(parsed.expenses)) this.expenses = parsed.expenses;
+          if (Array.isArray(parsed.expenses)) {
+            this.expenses = this.sortExpensesNewestFirst(parsed.expenses);
+          }
           if (Array.isArray(parsed.incomeHeads)) this.incomeHeads = parsed.incomeHeads;
           if (Array.isArray(parsed.incomes)) this.incomes = parsed.incomes;
           if (Array.isArray(parsed.fuelAdvances)) this.fuelAdvances = parsed.fuelAdvances;
@@ -1222,6 +1224,85 @@ export class SheetsDatabaseManager {
     return out;
   }
 
+  private extractExpenseNumericOrder(item: Partial<ExpenseRecord>): number {
+    const idMatch = String(item?.id || '').match(/(\d{10,14})/);
+    if (idMatch) return Number(idMatch[1]) || 0;
+    const noMatch = String(item?.expenseNo || '').match(/EXP-(\d{4})-(\d+)/i);
+    if (noMatch) {
+      return Number(noMatch[1]) * 100000 + Number(noMatch[2]);
+    }
+    return 0;
+  }
+
+  private sortExpensesNewestFirst(list: ExpenseRecord[]): ExpenseRecord[] {
+    return [...list].sort((a, b) => {
+      const dateA = String(a?.date || '').trim().slice(0, 10);
+      const dateB = String(b?.date || '').trim().slice(0, 10);
+      if (dateA !== dateB) return dateB.localeCompare(dateA);
+
+      const orderDiff =
+        this.extractExpenseNumericOrder(b) - this.extractExpenseNumericOrder(a);
+      if (orderDiff !== 0) return orderDiff;
+
+      return String(b?.expenseNo || '').localeCompare(String(a?.expenseNo || ''));
+    });
+  }
+
+  private mergeExpensesSafely(
+    primaryList: ExpenseRecord[],
+    secondaryList: ExpenseRecord[]
+  ): ExpenseRecord[] {
+    const out: ExpenseRecord[] = [];
+    const seenIds = new Set<string>();
+    const usedExpenseNos = new Set<string>();
+
+    const pushExpense = (item: ExpenseRecord, reassignOnNoCollision: boolean) => {
+      if (!item || !item.id) return;
+      const cleanId = String(item.id).trim();
+      const cleanNo = String(item.expenseNo || '').trim();
+      if (!cleanId || this.explicitlyDeletedIds.has(cleanId)) return;
+      if (cleanNo && this.explicitlyDeletedIds.has(cleanNo)) return;
+
+      if (seenIds.has(cleanId)) {
+        if (typeof item.billPhoto === 'string' && item.billPhoto.startsWith('data:')) {
+          const existing = out.find(e => String(e.id).trim() === cleanId);
+          if (existing && (!existing.billPhoto || existing.billPhoto === '[ATTACHMENT_STORED]')) {
+            existing.billPhoto = item.billPhoto;
+          }
+        }
+        return;
+      }
+
+      let finalItem = item;
+      if (cleanNo && usedExpenseNos.has(cleanNo) && reassignOnNoCollision) {
+        const ymPrefix = cleanNo.slice(0, 9).startsWith('EXP-')
+          ? cleanNo.slice(0, 9)
+          : `EXP-${String(item.date || getIstDateTimeParts().dateStr).slice(2, 7).replace('-', '')}-`;
+        let seq = 1;
+        for (const existingNo of usedExpenseNos) {
+          if (existingNo.startsWith(ymPrefix)) {
+            const parsed = parseInt(existingNo.slice(ymPrefix.length), 10);
+            if (!isNaN(parsed) && parsed >= seq) seq = parsed + 1;
+          }
+        }
+        let candidate = `${ymPrefix}${seq.toString().padStart(3, '0')}`;
+        while (usedExpenseNos.has(candidate) || this.explicitlyDeletedIds.has(candidate)) {
+          seq++;
+          candidate = `${ymPrefix}${seq.toString().padStart(3, '0')}`;
+        }
+        finalItem = { ...item, expenseNo: candidate };
+      }
+
+      seenIds.add(cleanId);
+      if (finalItem.expenseNo) usedExpenseNos.add(String(finalItem.expenseNo).trim());
+      out.push(finalItem);
+    };
+
+    for (const item of primaryList) pushExpense(item, false);
+    for (const item of secondaryList) pushExpense(item, true);
+    return this.sortExpensesNewestFirst(out);
+  }
+
   private parseSystemUsersFromSheet(rows: any[][] | undefined | null): SystemUser[] {
     if (!Array.isArray(rows) || rows.length < 2) return [];
     const users: SystemUser[] = [];
@@ -1531,8 +1612,8 @@ export class SheetsDatabaseManager {
         }
         const remote = this.parseExpensesFromSheet(tabMap.get('Expenses_Fuel_Ledger'), prevExpAttMap);
         this.expenses = keepRecentLocalLedgers
-          ? this.unionPermanentRecords(this.expenses, remote, e => e.expenseNo)
-          : remote.filter(e => !this.explicitlyDeletedIds.has(e.id));
+          ? this.mergeExpensesSafely(this.expenses, remote)
+          : this.sortExpensesNewestFirst(remote.filter(e => !this.explicitlyDeletedIds.has(e.id)));
       }
       if ((tabMap.get('Income_Heads') || []).length >= 1) {
         this.incomeHeads = this.parseRowsFromSheet<IncomeHead>(tabMap.get('Income_Heads'), true);
@@ -2285,7 +2366,7 @@ export class SheetsDatabaseManager {
           }
         }
         const remoteExp = this.parseExpensesFromSheet(remoteMap.get('Expenses_Fuel_Ledger'), prevExpAttMap);
-        this.expenses = this.unionPermanentRecords(this.expenses, remoteExp, e => e.expenseNo);
+        this.expenses = this.mergeExpensesSafely(this.expenses, remoteExp);
       }
       if (remoteMap.has('Other_Incomes')) {
         const remoteInc = this.parseRowsFromSheet<IncomeRecord>(remoteMap.get('Other_Incomes'), true);
@@ -11450,7 +11531,7 @@ export class SheetsDatabaseManager {
 
   // --- Expenses & Ledgers ---
   public getExpenses(vehicleNumber?: string, category?: string) {
-    let list = [...this.expenses];
+    let list = this.sortExpensesNewestFirst(this.expenses);
     if (vehicleNumber && vehicleNumber !== 'all') list = list.filter(e => e.vehicleNumber === vehicleNumber);
     if (category && category !== 'all') list = list.filter(e => e.category === category);
     return list;
@@ -11904,10 +11985,11 @@ export class SheetsDatabaseManager {
         approvedBy:
           approvalStatus === 'Approved' ? 'Direct Acceptance (No Approval Required)' : undefined,
         approvedAt:
-          approvalStatus === 'Approved' ? new Date().toISOString().split('T')[0] : undefined,
+          approvalStatus === 'Approved' ? getIstDateTimeParts().dateStr : undefined,
       };
 
       this.expenses.unshift(record);
+      this.expenses = this.sortExpensesNewestFirst(this.expenses);
 
       if (record.approvalStatus === 'Approved') {
         this.postApprovedExpenseSideEffects(record, !!data.skipLogbookSync);
@@ -12069,6 +12151,7 @@ export class SheetsDatabaseManager {
       };
 
       this.expenses[idx] = updated;
+      this.expenses = this.sortExpensesNewestFirst(this.expenses);
 
       // 2. Sync Journal Voucher, Vehicle Log Book, Vehicle Odometer, and all Chart of Accounts balances
       if (updated.approvalStatus === 'Approved') {

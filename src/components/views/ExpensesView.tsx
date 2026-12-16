@@ -7,7 +7,7 @@ import { ExpenseRecord, ExpenseHead, Vehicle, Route, Student, SchoolConfig, Fuel
 import { api } from '../../services/api.js';
 import { PrintExportToolbar, FilterPopover } from '../../utils/exportPrint.js';
 import { readFileCompressed } from '../../utils/fileCompressor.js';
-import { getRateForFuelType, inferFuelTypeFromText } from '../../utils/logBookReconciliation.js';
+import { getIstDateTimeParts, getRateForFuelType, inferFuelTypeFromText } from '../../utils/logBookReconciliation.js';
 import { sanitizeBillExtractedSummary } from '../../utils/billOcrUtils.js';
 import {
   normalizeCampus,
@@ -86,7 +86,7 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
       .sort((a, b) => (a.bucket !== b.bucket ? a.bucket - b.bucket : a.idx - b.idx))
       .map((item) => item.head);
   }, [rawExpenseHeads]);
-  const todayStr = new Date().toISOString().split('T')[0];
+  const todayStr = getIstDateTimeParts().dateStr;
   const isAssistant = currentRole === 'Transport Assistant';
   const lockedCampus: ResolvedCampus | null = isAssistant
     ? normalizeCampus(userCampus) || 'Sr'
@@ -399,21 +399,31 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
     matchesCampusFilter(getExpenseCampus(exp, vehicles, routes, students), selectedCampus)
   );
 
-  const filteredExpenses = scopedExpenses.filter((exp) => {
-    const matchesSearch =
-      exp.vendorName.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      exp.narration.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      exp.expenseNo.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      (exp.billNumber && exp.billNumber.toLowerCase().includes(searchQuery.toLowerCase())) ||
-      (exp.vehicleNumber && exp.vehicleNumber.toLowerCase().includes(searchQuery.toLowerCase()));
-    const matchesCategory = selectedCategory === 'all' || exp.category === selectedCategory;
-    const matchesVehicle = selectedVehicle === 'all' || exp.vehicleNumber === selectedVehicle;
-    const statusVal = exp.approvalStatus || 'Approved';
-    const matchesStatus = selectedApprovalStatus === 'all' || statusVal === selectedApprovalStatus;
-    const matchesFrom = !dateFrom || exp.date >= dateFrom;
-    const matchesTo = !dateTo || exp.date <= dateTo;
-    return matchesSearch && matchesCategory && matchesVehicle && matchesStatus && matchesFrom && matchesTo;
-  });
+  const filteredExpenses = scopedExpenses
+    .filter((exp) => {
+      const matchesSearch =
+        exp.vendorName.toLowerCase().includes(searchQuery.toLowerCase()) ||
+        exp.narration.toLowerCase().includes(searchQuery.toLowerCase()) ||
+        exp.expenseNo.toLowerCase().includes(searchQuery.toLowerCase()) ||
+        (exp.billNumber && exp.billNumber.toLowerCase().includes(searchQuery.toLowerCase())) ||
+        (exp.vehicleNumber && exp.vehicleNumber.toLowerCase().includes(searchQuery.toLowerCase()));
+      const matchesCategory = selectedCategory === 'all' || exp.category === selectedCategory;
+      const matchesVehicle = selectedVehicle === 'all' || exp.vehicleNumber === selectedVehicle;
+      const statusVal = exp.approvalStatus || 'Approved';
+      const matchesStatus = selectedApprovalStatus === 'all' || statusVal === selectedApprovalStatus;
+      const matchesFrom = !dateFrom || exp.date >= dateFrom;
+      const matchesTo = !dateTo || exp.date <= dateTo;
+      return matchesSearch && matchesCategory && matchesVehicle && matchesStatus && matchesFrom && matchesTo;
+    })
+    .sort((a, b) => {
+      const dateA = String(a.date || '').trim().slice(0, 10);
+      const dateB = String(b.date || '').trim().slice(0, 10);
+      if (dateA !== dateB) return dateB.localeCompare(dateA);
+      const idNumA = Number(String(a.id || '').match(/(\d{10,14})/)?.[1] || 0);
+      const idNumB = Number(String(b.id || '').match(/(\d{10,14})/)?.[1] || 0);
+      if (idNumA !== idNumB) return idNumB - idNumA;
+      return String(b.expenseNo || '').localeCompare(String(a.expenseNo || ''));
+    });
 
   // Paid / Approved totals only incorporate Approved expenses
   const approvedExpenses = filteredExpenses.filter(
