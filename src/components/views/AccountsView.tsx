@@ -3,7 +3,7 @@ import {
   Landmark, BookOpen, Scale, Plus, Search, 
   CheckCircle, AlertTriangle, Truck, GraduationCap, 
   FileText, X, IndianRupee, Tag, Upload, Eye, Trash2, Lock, Calendar, ArrowRightLeft,
-  BarChart3, Printer, PhoneCall, ChevronDown, ChevronRight, Users, Filter, Clock, MessageSquare, Pencil
+  BarChart3, Printer, PhoneCall, ChevronDown, ChevronRight, Users, Filter, Clock, MessageSquare, Pencil, RefreshCw
 } from 'lucide-react';
 import { 
   AccountHead, JournalVoucher, JournalLine, 
@@ -106,6 +106,8 @@ interface AccountsViewProps {
     transferredBy?: string;
   }) => Promise<any>;
   onDeleteVoucher?: (id: string, reason?: string) => Promise<void>;
+  onRefreshData?: () => Promise<void>;
+  isRefreshingData?: boolean;
 }
 
 export const AccountsView: React.FC<AccountsViewProps> = ({
@@ -143,6 +145,8 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
   onWithdrawFromBank,
   onInterCampusTransfer,
   onDeleteVoucher,
+  onRefreshData,
+  isRefreshingData = false,
 }) => {
   const expenseHeads = React.useMemo(() => {
     const getBucket = (h: ExpenseHead) => {
@@ -2668,6 +2672,19 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
                   { header: 'Expense (INR)', accessor: (r) => r.expenseAmount || '' },
                 ]}
               />
+
+              {onRefreshData && (
+                <button
+                  type="button"
+                  disabled={isRefreshingData}
+                  onClick={() => onRefreshData()}
+                  className="flex items-center gap-1.5 px-3 py-2 bg-slate-100 hover:bg-slate-200 disabled:opacity-60 text-slate-800 font-bold text-xs rounded-xl border border-slate-200 transition-colors cursor-pointer whitespace-nowrap"
+                  title="Sync latest entries from Google Sheets"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${isRefreshingData ? 'animate-spin text-indigo-600' : ''}`} />
+                  <span>{isRefreshingData ? 'Syncing...' : 'Refresh'}</span>
+                </button>
+              )}
 
               {!isReadOnly && onDepositCashToBank && (
                 <button

@@ -271,12 +271,12 @@ export class SheetsDatabaseManager {
             this.isFlushingRemoteSync ||
             this.directRemoteFlushCount > 0 ||
             this.queueCount > 0 ||
-            (this.lastLocalWriteAt > 0 && Date.now() - this.lastLocalWriteAt < 4000);
+            (this.lastLocalWriteAt > 0 && Date.now() - this.lastLocalWriteAt < 1200);
           if (!this.hasHydratedFromSheets) {
             await this.hydrateFromGoogleSheets(true);
-          } else if (forceFresh && !hasActiveLocalSync && Date.now() - this.lastHydratedAt > 5000) {
+          } else if (forceFresh && !hasActiveLocalSync && Date.now() - this.lastHydratedAt > 800) {
             await this.hydrateFromGoogleSheets(true);
-          } else if (process.env.VERCEL && !hasActiveLocalSync && Date.now() - this.lastHydratedAt > 15000) {
+          } else if (process.env.VERCEL && !hasActiveLocalSync && Date.now() - this.lastHydratedAt > 4000) {
             await this.hydrateFromGoogleSheets(true);
           } else if (this.lastHydratedAt === 0) {
             await this.hydrateFromGoogleSheets(false);
@@ -354,7 +354,13 @@ export class SheetsDatabaseManager {
             this.explicitlyDeletedIds = new Set(
               parsed.explicitlyDeletedIds
                 .map((x: any) => String(x || '').trim())
-                .filter((x: string) => Boolean(x) && !/^WL-\d{4}-/i.test(x))
+                .filter(
+                  (x: string) =>
+                    Boolean(x) &&
+                    !/^WL-\d{4}-/i.test(x) &&
+                    !/^(?:JV-)?(?:EXP|INC)-\d{4}-\d+$/i.test(x) &&
+                    !/^REC-(?!2611-0001$)\d{4}-\d+$/i.test(x)
+                )
             );
           }
           if (Array.isArray(parsed.deletionAuditLog)) {
@@ -1495,6 +1501,7 @@ export class SheetsDatabaseManager {
           });
 
           // 1. Hydrate School_Masters
+          let strippedLegacyDeletedSeqTokens = false;
           const schoolMastersRows = tabMap.get('School_Masters');
           if (schoolMastersRows && schoolMastersRows.length >= 2 && schoolMastersRows[1]?.length > 0) {
             const row2 = schoolMastersRows[1];
@@ -1561,6 +1568,13 @@ export class SheetsDatabaseManager {
                 if (Array.isArray(parsedDel)) {
                   for (const dId of parsedDel) {
                     const clean = String(dId || '').trim();
+                    if (
+                      /^(?:JV-)?(?:EXP|INC)-\d{4}-\d+$/i.test(clean) ||
+                      /^REC-(?!2611-0001$)\d{4}-\d+$/i.test(clean)
+                    ) {
+                      strippedLegacyDeletedSeqTokens = true;
+                      continue;
+                    }
                     if (clean && !/^WL-\d{4}-/i.test(clean)) {
                       this.explicitlyDeletedIds.add(clean);
                     }
@@ -1865,6 +1879,8 @@ export class SheetsDatabaseManager {
               'Members_Transport',
               'Chart_Of_Accounts',
             ]).catch(() => {});
+          } else if (strippedLegacyDeletedSeqTokens) {
+            this.flushToGoogleSheetsRemote(['School_Masters']).catch(() => {});
           }
           return;
         } catch (err: any) {
@@ -2361,7 +2377,7 @@ export class SheetsDatabaseManager {
     return this.flushToGoogleSheetsRemote(onlyTabs);
   }
 
-  private async syncTabsWithBoundedTimeout(onlyTabs: string[], maxWaitMs = 4500): Promise<void> {
+  private async syncTabsWithBoundedTimeout(onlyTabs: string[], maxWaitMs = 9500): Promise<void> {
     try {
       await Promise.race([
         this.internalSyncToGoogleSheets(Boolean(process.env.VERCEL), onlyTabs).catch(() => undefined),
@@ -3342,8 +3358,9 @@ export class SheetsDatabaseManager {
     }
   }
 
-  public async syncToGoogleSheets(): Promise<{ success: boolean; message: string }> {
-    return this.enqueueWrite(() => this.internalSyncToGoogleSheets(true));
+  public async syncToGoogleSheets(onlyTabs?: string[]): Promise<{ success: boolean; message: string }> {
+    const cleanTabs = Array.isArray(onlyTabs) && onlyTabs.length > 0 ? onlyTabs : undefined;
+    return this.enqueueWrite(() => this.internalSyncToGoogleSheets(true, cleanTabs));
   }
 
   // --- Masters: Config & Branding ---
@@ -11841,7 +11858,9 @@ export class SheetsDatabaseManager {
       if (existingIdx >= 0) {
         const [removed] = this.vouchers.splice(existingIdx, 1);
         if (removed?.id) this.explicitlyDeletedIds.add(removed.id);
-        if (removed?.voucherNo) this.explicitlyDeletedIds.add(removed.voucherNo);
+        if (removed?.id && /^vch-row-/i.test(removed.id) && removed?.voucherNo) {
+          this.explicitlyDeletedIds.add(removed.voucherNo);
+        }
       }
       record.voucherId = undefined;
       return;
@@ -12032,13 +12051,31 @@ export class SheetsDatabaseManager {
         }
         const litresAdded = this.resolveExpenseFuelLitres(record, veh);
 
-        const existingLog = this.odometerLogs.find(
-          l => l.vehicleNumber === veh.registrationNumber && l.date === record.date && !l.expenseId
+        const activeExpenseIds = new Set(
+          this.expenses.filter(e => e.id !== record.id).map(e => String(e.id || '').trim())
         );
+        const orphanedLog = this.odometerLogs.find(
+          l =>
+            String(l.id || '').startsWith('odo-exp-') &&
+            l.date === record.date &&
+            (l.vehicleNumber === veh.registrationNumber || l.vehicleId === veh.id) &&
+            Number(l.expenseAmount || 0) === Number(record.amount || 0) &&
+            (!l.expenseId || !activeExpenseIds.has(String(l.expenseId).trim()))
+        );
+        const existingLog =
+          orphanedLog ||
+          this.odometerLogs.find(
+            l => l.vehicleNumber === veh.registrationNumber && l.date === record.date && !l.expenseId
+          );
         const expNote = `[Expense ${record.expenseNo}] ${record.category}: ₹${record.amount}${
           litresAdded ? ` (${litresAdded}L)` : ''
         } (${record.vendorName || 'Vendor'}) - ${record.narration || ''}`;
-        if (existingLog) {
+        if (orphanedLog) {
+          orphanedLog.expenseId = record.id;
+          orphanedLog.expenseCategory = record.category;
+          orphanedLog.expenseAmount = record.amount;
+          orphanedLog.defectsReported = expNote;
+        } else if (existingLog) {
           existingLog.expenseId = record.id;
           existingLog.expenseCategory = record.category;
           existingLog.expenseAmount = (existingLog.expenseAmount || 0) + record.amount;
@@ -12115,10 +12152,25 @@ export class SheetsDatabaseManager {
           if (!isNaN(n) && n > maxSeq) maxSeq = n;
         }
       }
+      for (const aud of this.deletionAuditLog) {
+        if (aud.entityType === 'Expense' && aud.referenceNo) {
+          const m = String(aud.referenceNo).match(/EXP-\d{4}-(\d+)/);
+          if (m) {
+            const n = parseInt(m[1], 10);
+            if (!isNaN(n) && n > maxSeq) maxSeq = n;
+          }
+        }
+      }
+      const auditedDeletedExpNos = new Set(
+        this.deletionAuditLog
+          .filter(aud => aud.entityType === 'Expense' && aud.referenceNo)
+          .map(aud => String(aud.referenceNo || '').trim())
+      );
       let nextSeq = Math.max(this.expenses.length + 1, maxSeq + 1);
       let expNo = `${ymPrefix}${nextSeq.toString().padStart(3, '0')}`;
       while (
         usedExpNos.has(expNo) ||
+        auditedDeletedExpNos.has(expNo) ||
         this.explicitlyDeletedIds.has(expNo) ||
         this.explicitlyDeletedIds.has(`JV-${expNo}`)
       ) {
@@ -12180,7 +12232,7 @@ export class SheetsDatabaseManager {
             'Vehicles_Master',
             'Daily_Log_Book_24H',
           ]),
-          new Promise<void>(resolve => setTimeout(resolve, 4000)),
+          new Promise<void>(resolve => setTimeout(resolve, 9500)),
         ]);
       } catch {
         // Non-fatal: local snapshot saved
@@ -12352,7 +12404,7 @@ export class SheetsDatabaseManager {
             'Daily_Log_Book_24H',
             'School_Masters',
           ]),
-          new Promise<void>(resolve => setTimeout(resolve, 4000)),
+          new Promise<void>(resolve => setTimeout(resolve, 9500)),
         ]);
       } catch {
         // Non-fatal: local snapshot saved
@@ -12533,7 +12585,7 @@ export class SheetsDatabaseManager {
             'Daily_Log_Book_24H',
             'School_Masters',
           ]),
-          new Promise<void>(resolve => setTimeout(resolve, 4000)),
+          new Promise<void>(resolve => setTimeout(resolve, 9500)),
         ]);
       } catch {
         // Non-fatal: local snapshot saved
@@ -12554,14 +12606,19 @@ export class SheetsDatabaseManager {
       const target = this.expenses.find(e => e.id === id);
       if (id) this.explicitlyDeletedIds.add(String(id).trim());
       if (target) {
-        if (target.expenseNo) this.explicitlyDeletedIds.add(String(target.expenseNo).trim());
+        if (target.id) this.explicitlyDeletedIds.add(String(target.id).trim());
+        if (target.id && /^exp-row-/i.test(target.id) && target.expenseNo) {
+          this.explicitlyDeletedIds.add(String(target.expenseNo).trim());
+        }
         const targetVoucherNo = `JV-${target.expenseNo}`;
         const vch = this.vouchers.find(
           v => (target.voucherId && v.id === target.voucherId) || v.voucherNo === targetVoucherNo
         );
         if (vch) {
-          this.explicitlyDeletedIds.add(vch.id);
-          this.explicitlyDeletedIds.add(vch.voucherNo);
+          if (vch.id) this.explicitlyDeletedIds.add(vch.id);
+          if (vch.id && /^vch-row-/i.test(vch.id) && vch.voucherNo) {
+            this.explicitlyDeletedIds.add(vch.voucherNo);
+          }
           this.vouchers = this.vouchers.filter(v => v.id !== vch.id && v.voucherNo !== targetVoucherNo);
         }
         this.removeExpenseLogbookEffects(target);
@@ -12593,7 +12650,7 @@ export class SheetsDatabaseManager {
             'Daily_Log_Book_24H',
             'School_Masters',
           ]),
-          new Promise<void>(resolve => setTimeout(resolve, 4000)),
+          new Promise<void>(resolve => setTimeout(resolve, 9500)),
         ]);
       } catch {
         // Non-fatal: local snapshot saved
@@ -12914,9 +12971,21 @@ export class SheetsDatabaseManager {
           if (!isNaN(parsed) && parsed >= nextSeq) nextSeq = parsed + 1;
         }
       }
+      const auditedDeletedIncNos = new Set<string>();
+      for (const aud of this.deletionAuditLog) {
+        if (aud.entityType === 'Income' && aud.referenceNo) {
+          const cleanRef = String(aud.referenceNo).trim();
+          auditedDeletedIncNos.add(cleanRef);
+          if (cleanRef.startsWith(ymPrefix)) {
+            const parsed = parseInt(cleanRef.slice(ymPrefix.length), 10);
+            if (!isNaN(parsed) && parsed >= nextSeq) nextSeq = parsed + 1;
+          }
+        }
+      }
       let incNo = `${ymPrefix}${nextSeq.toString().padStart(3, '0')}`;
       while (
         usedNos.has(incNo) ||
+        auditedDeletedIncNos.has(incNo) ||
         this.explicitlyDeletedIds.has(incNo) ||
         this.explicitlyDeletedIds.has(`JV-${incNo}`)
       ) {
@@ -12977,7 +13046,10 @@ export class SheetsDatabaseManager {
       }
       const target = this.incomes.find(i => i.id === id);
       if (id) this.explicitlyDeletedIds.add(String(id).trim());
-      if (target?.incomeNo) this.explicitlyDeletedIds.add(String(target.incomeNo).trim());
+      if (target?.id) this.explicitlyDeletedIds.add(String(target.id).trim());
+      if (target?.id && /^inc-row-/i.test(target.id) && target?.incomeNo) {
+        this.explicitlyDeletedIds.add(String(target.incomeNo).trim());
+      }
       this.incomes = this.incomes.filter(i => i.id !== id);
 
       if (target) {
@@ -12987,7 +13059,7 @@ export class SheetsDatabaseManager {
         );
         if (linkedVoucher) {
           if (linkedVoucher.id) this.explicitlyDeletedIds.add(String(linkedVoucher.id).trim());
-          if (linkedVoucher.voucherNo) {
+          if (linkedVoucher.id && /^vch-row-/i.test(linkedVoucher.id) && linkedVoucher.voucherNo) {
             this.explicitlyDeletedIds.add(String(linkedVoucher.voucherNo).trim());
           }
           this.vouchers = this.vouchers.filter(
@@ -13400,13 +13472,20 @@ export class SheetsDatabaseManager {
       }
       const vNo = String(target.voucherNo || '');
       if (vNo.startsWith('JV-EXP-')) {
-        throw new Error('Linked expense vouchers must be deleted from the Expenses ledger.');
+        const hasLinkedExpense = this.expenses.some(
+          e => e.voucherId === target.id || `JV-${e.expenseNo}` === vNo
+        );
+        if (hasLinkedExpense) {
+          throw new Error('Linked expense vouchers must be deleted from the Expenses ledger.');
+        }
       }
       if (vNo.startsWith('JV-INC-')) {
         throw new Error('Linked other-income vouchers must be deleted from the Other Income ledger.');
       }
       if (target.id) this.explicitlyDeletedIds.add(String(target.id).trim());
-      if (target.voucherNo) this.explicitlyDeletedIds.add(String(target.voucherNo).trim());
+      if (target.id && /^vch-row-/i.test(target.id) && target.voucherNo) {
+        this.explicitlyDeletedIds.add(String(target.voucherNo).trim());
+      }
       this.deletionAuditLog.push({
         id: target.id,
         entityType: 'Voucher',
@@ -13648,9 +13727,24 @@ export class SheetsDatabaseManager {
           if (!isNaN(num) && num > maxSeq) maxSeq = num;
         }
       }
+      const auditedDeletedRecNos = new Set<string>();
+      for (const aud of this.deletionAuditLog) {
+        if (aud.entityType === 'Receipt' && aud.referenceNo) {
+          const cleanRef = String(aud.referenceNo).trim();
+          auditedDeletedRecNos.add(cleanRef);
+          if (cleanRef.startsWith(ymPrefix)) {
+            const num = parseInt(cleanRef.slice(ymPrefix.length), 10);
+            if (!isNaN(num) && num > maxSeq) maxSeq = num;
+          }
+        }
+      }
       let nextSeq = Math.max(this.receipts.length + 1, maxSeq + 1);
       let receiptNo = `${ymPrefix}${nextSeq.toString().padStart(4, '0')}`;
-      while (knownReceiptNos.has(receiptNo) || this.explicitlyDeletedIds.has(receiptNo)) {
+      while (
+        knownReceiptNos.has(receiptNo) ||
+        auditedDeletedRecNos.has(receiptNo) ||
+        this.explicitlyDeletedIds.has(receiptNo)
+      ) {
         nextSeq++;
         receiptNo = `${ymPrefix}${nextSeq.toString().padStart(4, '0')}`;
       }
@@ -13752,7 +13846,7 @@ export class SheetsDatabaseManager {
       try {
         await Promise.race([
           this.internalSyncToGoogleSheets(true, receiptTabs),
-          new Promise<void>((resolve) => setTimeout(resolve, 4000)),
+          new Promise<void>((resolve) => setTimeout(resolve, 9500)),
         ]);
       } catch {
         // Non-fatal: local snapshot is already saved and background flush can retry
@@ -13808,7 +13902,9 @@ export class SheetsDatabaseManager {
 
       const [deleted] = this.receipts.splice(idx, 1);
       if (deleted.id) this.explicitlyDeletedIds.add(String(deleted.id).trim());
-      if (deleted.receiptNo) this.explicitlyDeletedIds.add(String(deleted.receiptNo).trim());
+      if (deleted.id && /^rec-row-/i.test(deleted.id) && deleted.receiptNo) {
+        this.explicitlyDeletedIds.add(String(deleted.receiptNo).trim());
+      }
       this.deletionAuditLog.push({
         id: deleted.id,
         entityType: 'Receipt',

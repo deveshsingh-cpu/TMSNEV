@@ -143,6 +143,7 @@ export function App() {
   const [error, setError] = useState<string | null>(null);
   const [isShowingOfflineCache, setIsShowingOfflineCache] = useState<boolean>(false);
   const [isRefreshingExpenses, setIsRefreshingExpenses] = useState<boolean>(false);
+  const [isRefreshingData, setIsRefreshingData] = useState<boolean>(false);
   const lastLiveSyncAtRef = useRef<number>(0);
   const syncInFlightRef = useRef<Promise<void> | null>(null);
   const attendanceBackfilledRef = useRef<boolean>(false);
@@ -539,10 +540,12 @@ export function App() {
         }
       })();
       syncInFlightRef.current = work;
+      if (forceSync) setIsRefreshingData(true);
       try {
         await work;
       } finally {
         syncInFlightRef.current = null;
+        if (forceSync) setIsRefreshingData(false);
       }
     },
     [applyBootstrapPayload, scheduleAttendanceBackfill, students.length, expenses.length]
@@ -587,7 +590,7 @@ export function App() {
     if (!currentUser) return;
     const syncIfStale = () => {
       if (document.visibilityState !== 'visible') return;
-      if (Date.now() - lastLiveSyncAtRef.current < 15000) return;
+      if (Date.now() - lastLiveSyncAtRef.current < 2500) return;
       if (activeNav === 'expenses') {
         refreshExpensesQuick().catch(() => {});
       } else {
@@ -602,10 +605,14 @@ export function App() {
     document.addEventListener('visibilitychange', handleVisibility);
     window.addEventListener('focus', syncIfStale);
     const interval = setInterval(() => {
-      if (document.visibilityState === 'visible' && Date.now() - lastLiveSyncAtRef.current >= 55000) {
-        loadAllData(true).catch(() => {});
+      if (document.visibilityState === 'visible' && Date.now() - lastLiveSyncAtRef.current >= 20000) {
+        if (activeNav === 'expenses') {
+          refreshExpensesQuick().catch(() => {});
+        } else {
+          loadAllData(true).catch(() => {});
+        }
       }
-    }, 60000);
+    }, 25000);
     return () => {
       document.removeEventListener('visibilitychange', handleVisibility);
       window.removeEventListener('focus', syncIfStale);
@@ -794,14 +801,15 @@ export function App() {
     setActiveNav(normalizedKey);
     setActiveSubTab(targetSubTab);
 
-    if (Date.now() - lastLiveSyncAtRef.current > 15000) {
+    if (Date.now() - lastLiveSyncAtRef.current > 1500) {
       if (normalizedKey === 'expenses') {
         refreshExpensesQuick().catch(() => {});
       } else if (
         normalizedKey === 'accounts' ||
         normalizedKey === 'fees' ||
         normalizedKey === 'dashboard' ||
-        normalizedKey === 'operations'
+        normalizedKey === 'operations' ||
+        normalizedKey === 'vehicles'
       ) {
         loadAllData(true).catch(() => {});
       }
@@ -1883,7 +1891,14 @@ export function App() {
     await loadAllData();
   };
   const handleAddExpense = async (data: Omit<ExpenseRecord, 'id' | 'expenseNo'>) => {
-    await api.addExpense(data);
+    const saved = await api.addExpense(data);
+    if (saved && saved.id) {
+      setExpenses((prev) => [saved, ...prev.filter((e) => e.id !== saved.id)]);
+      patchCachedBootstrap((boot) => {
+        const prevExp = Array.isArray(boot.expenses) ? [...boot.expenses] : [];
+        boot.expenses = [saved, ...prevExp.filter((e: ExpenseRecord) => e.id !== saved.id)];
+      });
+    }
     await loadAllData();
   };
   const handleUpdateExpense = async (
@@ -2852,7 +2867,17 @@ export function App() {
                       ? 'trial_balance'
                       : 'day_book'
                   }
-                  onTabChange={(tab) => setActiveSubTab(tab)}
+                  onTabChange={(tab) => {
+                    setActiveSubTab(tab);
+                    if (
+                      (tab === 'day_book' || tab === 'income' || tab === 'vouchers') &&
+                      Date.now() - lastLiveSyncAtRef.current > 1500
+                    ) {
+                      loadAllData(true).catch(() => {});
+                    }
+                  }}
+                  onRefreshData={() => loadAllData(true)}
+                  isRefreshingData={isRefreshingData}
                   accounts={accounts}
                   vouchers={vouchers}
                   vehicles={vehicles}

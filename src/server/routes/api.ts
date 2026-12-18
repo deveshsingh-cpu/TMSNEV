@@ -140,9 +140,10 @@ apiRouter.post('/sheets/provision', async (_req: Request, res: Response) => {
   }
 });
 
-apiRouter.post('/sheets/sync', async (_req: Request, res: Response) => {
+apiRouter.post('/sheets/sync', async (req: Request, res: Response) => {
   try {
-    const result = await sheetsDb.syncToGoogleSheets();
+    const tabs = Array.isArray(req.body?.tabs) ? req.body.tabs : undefined;
+    const result = await sheetsDb.syncToGoogleSheets(tabs);
     res.json(result);
   } catch (err: any) {
     res.status(500).json({ error: err.message });
