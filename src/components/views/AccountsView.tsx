@@ -821,6 +821,13 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
     .filter((item) => item.effect.isInterCampusTransfer)
     .reduce((s, item) => s + (Number(item.voucher.totalDebit || item.voucher.totalCredit || 0) || 0), 0);
 
+  const scopedInterCampusTransfers = scopedVouchers
+    .map((v) => ({ voucher: v, effect: getVoucherCashBankContraEffect(v, selectedCampus) }))
+    .filter(({ effect }) => effect.isInterCampusTransfer)
+    .sort((a, b) =>
+      normalizeEntryDate(b.voucher.date).localeCompare(normalizeEntryDate(a.voucher.date))
+    );
+
   const netDayBookProfit = totalDayBookIncome - totalDayBookExpense;
 
   // Compute Opening Balance (prior to dayBookDateFrom), Selected Date/Period Flow, Net Cash & Closing Balance per Campus
@@ -4257,6 +4264,132 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
                     </table>
                   </div>
                 </div>
+              </div>
+            </div>
+          )}
+
+          {/* Dedicated Inter-Campus Fund Transfers Register on Other Income & Transfers Tab */}
+          {(scopedInterCampusTransfers.length > 0 || (isAdmin && onInterCampusTransfer)) && (
+            <div className="bg-white rounded-2xl border border-indigo-200 shadow-2xs overflow-hidden">
+              <div className="px-4 py-3 bg-indigo-50/80 border-b border-indigo-200 flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-bold text-indigo-950 flex items-center gap-1.5">
+                    <ArrowRightLeft className="w-4 h-4 text-indigo-700" />
+                    <span>
+                      Inter-Campus Balance Transfers ({scopedInterCampusTransfers.length}{' '}
+                      {scopedInterCampusTransfers.length === 1 ? 'entry' : 'entries'})
+                    </span>
+                  </h3>
+                  <span className="text-[11px] text-indigo-800">
+                    All transfers between Senior (Sr) &amp; Junior (Jr) Campus appear here, in Day Book, and under Journal Vouchers.
+                  </span>
+                </div>
+                {isAdmin && onInterCampusTransfer && (
+                  <button
+                    type="button"
+                    onClick={() => openBankTransferModal('inter_campus')}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-[11px] cursor-pointer"
+                  >
+                    <ArrowRightLeft className="w-3.5 h-3.5" />
+                    <span>New Campus Transfer</span>
+                  </button>
+                )}
+              </div>
+
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 font-bold uppercase text-[10px]">
+                    <tr>
+                      <th className="py-2.5 px-4">Date</th>
+                      <th className="py-2.5 px-3">Voucher No.</th>
+                      <th className="py-2.5 px-3">From (Deducted)</th>
+                      <th className="py-2.5 px-3">To (Received)</th>
+                      <th className="py-2.5 px-3">Bank / Ref</th>
+                      <th className="py-2.5 px-3">Narration</th>
+                      <th className="py-2.5 px-3 text-right font-mono">Amount (₹)</th>
+                      {isAdmin && onDeleteVoucher && <th className="py-2.5 px-4 text-right">Action</th>}
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {scopedInterCampusTransfers.length === 0 ? (
+                      <tr>
+                        <td
+                          colSpan={isAdmin && onDeleteVoucher ? 8 : 7}
+                          className="py-6 text-center text-slate-400"
+                        >
+                          No inter-campus fund transfers recorded yet.
+                        </td>
+                      </tr>
+                    ) : (
+                      scopedInterCampusTransfers.map(({ voucher: v }) => {
+                        const amt = Number(v.totalDebit || v.totalCredit || 0);
+                        const fromModeLabel = v.transferFromMode === 'Cash' ? 'Cash' : 'Online / Bank';
+                        const toModeLabel = v.transferToMode === 'Cash' ? 'Cash' : 'Online / Bank';
+                        return (
+                          <tr key={v.id} className="hover:bg-indigo-50/40">
+                            <td className="py-2.5 px-4 font-mono text-slate-700 whitespace-nowrap">
+                              {normalizeEntryDate(v.date)}
+                            </td>
+                            <td className="py-2.5 px-3 font-mono font-bold text-slate-900">
+                              {v.voucherNo}
+                            </td>
+                            <td className="py-2.5 px-3 whitespace-nowrap">
+                              <span className="px-2 py-0.5 rounded bg-rose-50 text-rose-800 border border-rose-200 font-bold text-[10px]">
+                                {v.transferFromCampus} ({fromModeLabel}) ↓
+                              </span>
+                            </td>
+                            <td className="py-2.5 px-3 whitespace-nowrap">
+                              <span className="px-2 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200 font-bold text-[10px]">
+                                {v.transferToCampus} ({toModeLabel}) ↑
+                              </span>
+                            </td>
+                            <td className="py-2.5 px-3 text-slate-600 text-[11px]">
+                              <div>{v.bankAccountName || 'Inter-Campus Contra'}</div>
+                              {v.referenceNo && (
+                                <span className="font-mono text-[10px] text-slate-400">Ref: {v.referenceNo}</span>
+                              )}
+                            </td>
+                            <td className="py-2.5 px-3 text-slate-700 max-w-xs truncate">
+                              {v.narration}
+                            </td>
+                            <td className="py-2.5 px-3 text-right font-mono font-bold text-indigo-700 whitespace-nowrap">
+                              ₹{amt.toLocaleString('en-IN')}
+                            </td>
+                            {isAdmin && onDeleteVoucher && (
+                              <td className="py-2.5 px-4 text-right">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setDeleteTarget({
+                                      entityType: 'Journal Voucher',
+                                      id: v.id,
+                                      referenceNo: v.voucherNo,
+                                      title:
+                                        v.narration ||
+                                        `${v.transferFromCampus} (${fromModeLabel}) ➔ ${v.transferToCampus} (${toModeLabel})`,
+                                      subtitle: `Inter-Campus Transfer (${v.transferFromCampus} ➔ ${v.transferToCampus})`,
+                                      date: normalizeEntryDate(v.date),
+                                      paymentMode: `${fromModeLabel} ➔ ${toModeLabel}`,
+                                      amount: amt,
+                                      campus: `${v.transferFromCampus} ➔ ${v.transferToCampus}`,
+                                      warningText:
+                                        'Deleting this campus transfer reverses the deduction from source campus and removes the addition on destination campus.',
+                                    })
+                                  }
+                                  className="px-2.5 py-1 bg-rose-50 hover:bg-rose-600 text-rose-700 hover:text-white border border-rose-200 rounded-lg text-[10px] font-bold inline-flex items-center gap-1 cursor-pointer transition-colors"
+                                  title="Delete / Reverse Wrong Campus Transfer (Reason Required)"
+                                >
+                                  <Trash2 className="w-3 h-3" />
+                                  <span>Delete</span>
+                                </button>
+                              </td>
+                            )}
+                          </tr>
+                        );
+                      })
+                    )}
+                  </tbody>
+                </table>
               </div>
             </div>
           )}
