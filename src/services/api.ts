@@ -872,8 +872,12 @@ export const api = {
     });
     return parseApiJson(res, 'Failed to update expense bill');
   },
-  deleteExpense: async (id: string) => {
-    const res = await fetch(`/api/expenses/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  deleteExpense: async (id: string, reason?: string, deletedBy?: string) => {
+    const res = await fetch(`/api/expenses/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reason, deletedBy }),
+    });
     return parseApiJson(res, 'Failed to delete expense');
   },
   updateExpenseApproval: async (
@@ -992,8 +996,12 @@ export const api = {
     });
     return parseApiJson(res, 'Failed to save income entry');
   },
-  deleteIncome: async (id: string) => {
-    const res = await fetch(`/api/incomes/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  deleteIncome: async (id: string, reason?: string, deletedBy?: string) => {
+    const res = await fetch(`/api/incomes/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reason, deletedBy }),
+    });
     return parseApiJson(res, 'Failed to delete income');
   },
 
@@ -1181,9 +1189,15 @@ export const api = {
     });
     return parseApiJson(res, 'Failed to record inter-campus balance transfer');
   },
-  deleteVoucher: async (id: string): Promise<{ success: boolean; accounts: AccountHead[] }> => {
+  deleteVoucher: async (
+    id: string,
+    reason?: string,
+    deletedBy?: string
+  ): Promise<{ success: boolean; accounts: AccountHead[] }> => {
     const res = await fetch(`/api/vouchers/${encodeURIComponent(id)}`, {
       method: 'DELETE',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reason, deletedBy }),
     });
     return parseApiJson(res, 'Failed to delete voucher');
   },
@@ -1230,9 +1244,11 @@ export const api = {
     }
     return res.json();
   },
-  deleteReceipt: async (id: string) => {
+  deleteReceipt: async (id: string, reason?: string, deletedBy?: string) => {
     const res = await fetch(`/api/receipts/${encodeURIComponent(id)}`, {
       method: 'DELETE',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reason, deletedBy }),
     });
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));

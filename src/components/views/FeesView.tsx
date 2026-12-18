@@ -58,7 +58,7 @@ interface FeesViewProps {
   onClearPreselectedStudent?: () => void;
   onRunBilling: (month: string) => Promise<{ createdCount: number; totalBilled: number }>;
   onRecordReceipt: (data: any) => Promise<any>;
-  onDeleteReceipt?: (id: string) => Promise<any>;
+  onDeleteReceipt?: (id: string, reason?: string) => Promise<any>;
   onAddFollowUp?: (data: Partial<FollowUpRecord>) => Promise<any>;
   onDeleteFollowUp?: (id: string) => Promise<any>;
   onIssueWarningLetter?: (data: Partial<WarningLetter>) => Promise<any>;
@@ -121,6 +121,8 @@ export const FeesView: React.FC<FeesViewProps> = ({
   >('receipts');
   const [statusMessage, setStatusMessage] = useState<{ type: 'success' | 'info' | 'warning'; text: string } | null>(null);
   const [receiptToDelete, setReceiptToDelete] = useState<FeeReceipt | null>(null);
+  const [receiptDeleteReason, setReceiptDeleteReason] = useState<string>('');
+  const [receiptDeleteError, setReceiptDeleteError] = useState<string | null>(null);
   const [isDeletingReceipt, setIsDeletingReceipt] = useState<boolean>(false);
   const [isSubmittingReceipt, setIsSubmittingReceipt] = useState<boolean>(false);
   const submittingReceiptRef = useRef<boolean>(false);
@@ -422,9 +424,15 @@ export const FeesView: React.FC<FeesViewProps> = ({
 
   const handleConfirmDeleteReceipt = async () => {
     if (!receiptToDelete || !onDeleteReceipt || deletingReceiptRef.current) return;
+    const trimmedReason = receiptDeleteReason.trim();
+    if (trimmedReason.length < 3) {
+      setReceiptDeleteError('Please enter a valid deletion reason (minimum 3 characters).');
+      return;
+    }
     const target = receiptToDelete;
     deletingReceiptRef.current = true;
     setIsDeletingReceipt(true);
+    setReceiptDeleteError(null);
 
     // Optimistically hide receipt and close the delete prompt immediately so user is never stuck
     setDeletedReceiptIds((prev) => {
@@ -434,9 +442,10 @@ export const FeesView: React.FC<FeesViewProps> = ({
       return next;
     });
     setReceiptToDelete(null);
+    setReceiptDeleteReason('');
 
     try {
-      const res = await onDeleteReceipt(target.id);
+      const res = await onDeleteReceipt(target.id, trimmedReason);
       const updatedBal =
         res && res.updatedBalanceDue !== undefined
           ? Number(res.updatedBalanceDue)
@@ -1966,7 +1975,11 @@ export const FeesView: React.FC<FeesViewProps> = ({
                           {isAdmin && onDeleteReceipt && (
                             <button
                               type="button"
-                              onClick={() => setReceiptToDelete(rec)}
+                              onClick={() => {
+                                setReceiptDeleteReason('');
+                                setReceiptDeleteError(null);
+                                setReceiptToDelete(rec);
+                              }}
                               className="px-2.5 py-1.5 bg-rose-50 hover:bg-rose-600 text-rose-700 hover:text-white border border-rose-200 rounded-lg text-xs font-semibold cursor-pointer inline-flex items-center gap-1 transition-colors"
                               title="Admin Only: Delete Wrong / Duplicate Fee Receipt"
                             >
@@ -4461,7 +4474,11 @@ export const FeesView: React.FC<FeesViewProps> = ({
                               {isAdmin && onDeleteReceipt && (
                                 <button
                                   type="button"
-                                  onClick={() => setReceiptToDelete(rec)}
+                                  onClick={() => {
+                                    setReceiptDeleteReason('');
+                                    setReceiptDeleteError(null);
+                                    setReceiptToDelete(rec);
+                                  }}
                                   className="px-2 py-1 rounded-md bg-rose-50 hover:bg-rose-600 text-rose-700 hover:text-white border border-rose-200 text-[10px] font-bold inline-flex items-center gap-1 cursor-pointer transition-colors"
                                   title="Delete this Receipt"
                                 >
@@ -5677,30 +5694,65 @@ export const FeesView: React.FC<FeesViewProps> = ({
             </div>
 
             <p className="text-slate-600 leading-relaxed">
-              Are you sure you want to permanently delete receipt{' '}
-              <strong className="text-slate-900">{receiptToDelete.receiptNo}</strong>? This will deduct{' '}
+              Deleting receipt{' '}
+              <strong className="text-slate-900">{receiptToDelete.receiptNo}</strong> will deduct{' '}
               <strong className="text-rose-700">₹{receiptToDelete.amount.toLocaleString('en-IN')}</strong> from{' '}
               <strong>{receiptToDelete.paymentMode}</strong> collections and recalculate{' '}
               <strong>{receiptToDelete.studentName}&apos;s</strong> pending dues automatically.
             </p>
 
+            <div>
+              <label className="block font-bold text-slate-800 mb-1.5">
+                Reason for Deleting this Receipt <span className="text-rose-600">*</span>
+              </label>
+              <textarea
+                value={receiptDeleteReason}
+                onChange={(e) => {
+                  setReceiptDeleteReason(e.target.value);
+                  if (receiptDeleteError) setReceiptDeleteError(null);
+                }}
+                disabled={isDeletingReceipt}
+                rows={3}
+                autoFocus
+                placeholder="Type why you are deleting this receipt (e.g., Duplicate entry, Wrong student, Wrong amount)..."
+                className="w-full p-2.5 border border-slate-300 focus:border-rose-500 focus:ring-2 focus:ring-rose-500/20 rounded-xl outline-none text-slate-900 bg-white resize-none"
+              />
+              <div className="flex items-center justify-between mt-1 text-[10px]">
+                <span className={receiptDeleteReason.trim().length >= 3 ? 'text-emerald-700 font-semibold' : 'text-slate-500'}>
+                  {receiptDeleteReason.trim().length >= 3
+                    ? 'Reason entered — deletion unlocked.'
+                    : 'Enter at least 3 characters to prevent accidental delete.'}
+                </span>
+                <span className="text-slate-400 font-mono">{receiptDeleteReason.trim().length} chars</span>
+              </div>
+              {receiptDeleteError && (
+                <div className="mt-2 p-2 rounded-lg bg-rose-50 border border-rose-200 text-rose-700 font-semibold">
+                  {receiptDeleteError}
+                </div>
+              )}
+            </div>
+
             <div className="flex items-center justify-end gap-2 pt-2">
               <button
                 type="button"
                 disabled={isDeletingReceipt}
-                onClick={() => setReceiptToDelete(null)}
+                onClick={() => {
+                  setReceiptToDelete(null);
+                  setReceiptDeleteReason('');
+                  setReceiptDeleteError(null);
+                }}
                 className="px-4 py-2 rounded-xl border border-slate-200 font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
               >
                 Cancel
               </button>
               <button
                 type="button"
-                disabled={isDeletingReceipt}
+                disabled={isDeletingReceipt || receiptDeleteReason.trim().length < 3}
                 onClick={handleConfirmDeleteReceipt}
-                className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:bg-rose-300 text-white font-bold inline-flex items-center gap-1.5 cursor-pointer shadow-xs"
+                className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:bg-rose-300 disabled:cursor-not-allowed text-white font-bold inline-flex items-center gap-1.5 cursor-pointer shadow-xs transition-colors"
               >
                 <Trash2 className="w-3.5 h-3.5" />
-                <span>{isDeletingReceipt ? 'Deleting Receipt...' : 'Yes, Delete Receipt'}</span>
+                <span>{isDeletingReceipt ? 'Deleting Receipt...' : 'Confirm Delete Receipt'}</span>
               </button>
             </div>
           </div>

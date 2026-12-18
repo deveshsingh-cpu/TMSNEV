@@ -9,6 +9,7 @@ import { PrintExportToolbar, FilterPopover } from '../../utils/exportPrint.js';
 import { readFileCompressed } from '../../utils/fileCompressor.js';
 import { getIstDateTimeParts, getRateForFuelType, inferFuelTypeFromText } from '../../utils/logBookReconciliation.js';
 import { sanitizeBillExtractedSummary } from '../../utils/billOcrUtils.js';
+import { DeleteReasonModal } from '../common/DeleteReasonModal.js';
 import {
   normalizeCampus,
   formatCampusLabel,
@@ -40,7 +41,7 @@ interface ExpensesViewProps {
     id: string,
     payload: { status: 'Approved' | 'Rejected'; approvedBy?: string; rejectionReason?: string }
   ) => Promise<any>;
-  onDeleteExpense?: (id: string) => Promise<void>;
+  onDeleteExpense?: (id: string, reason?: string) => Promise<void>;
   onSaveExpenseHead: (data: { id?: string; name: string; category?: string; requiresApproval?: boolean }) => Promise<ExpenseHead>;
   onDeleteExpenseHead: (id: string) => Promise<void>;
   onRefreshExpenses?: () => Promise<void>;
@@ -139,6 +140,8 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
   const [removeExistingBill, setRemoveExistingBill] = useState(false);
   const [expenseFormError, setExpenseFormError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [expenseToDelete, setExpenseToDelete] = useState<ExpenseRecord | null>(null);
+  const [isDeletingExpense, setIsDeletingExpense] = useState(false);
   const [previewBill, setPreviewBill] = useState<{ title: string; url: string } | null>(null);
   const [isReadingBillModal, setIsReadingBillModal] = useState(false);
   const [billReadStatus, setBillReadStatus] = useState<{
@@ -1193,9 +1196,9 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
                               {isAdmin && onDeleteExpense && (
                                 <button
                                   type="button"
-                                  onClick={() => onDeleteExpense(exp.id)}
+                                  onClick={() => setExpenseToDelete(exp)}
                                   className="p-1.5 rounded-lg text-rose-600 hover:bg-rose-50 cursor-pointer"
-                                  title="Delete Expense (Admin Only)"
+                                  title="Delete Expense (Reason Required)"
                                 >
                                   <Trash2 className="w-4 h-4" />
                                 </button>
@@ -2019,6 +2022,41 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
           </div>
         </div>
       )}
+      <DeleteReasonModal
+        target={
+          expenseToDelete
+            ? {
+                entityType: 'Expense',
+                id: expenseToDelete.id,
+                referenceNo: expenseToDelete.expenseNo,
+                title: expenseToDelete.vendorName || expenseToDelete.narration || 'Expense Entry',
+                subtitle: `${expenseToDelete.category}${
+                  expenseToDelete.vehicleNumber ? ` (${expenseToDelete.vehicleNumber})` : ''
+                }`,
+                date: expenseToDelete.date,
+                paymentMode: expenseToDelete.paymentMode,
+                amount: expenseToDelete.amount,
+                campus: expenseToDelete.campus === 'Jr' ? 'Junior (Jr)' : 'Senior (Sr)',
+                warningText:
+                  'Deleting this expense removes its linked journal voucher and restores the selected Cash/Bank balance.',
+              }
+            : null
+        }
+        isDeleting={isDeletingExpense}
+        onClose={() => {
+          if (!isDeletingExpense) setExpenseToDelete(null);
+        }}
+        onConfirm={async (reason) => {
+          if (!expenseToDelete || !onDeleteExpense) return;
+          setIsDeletingExpense(true);
+          try {
+            await onDeleteExpense(expenseToDelete.id, reason);
+            setExpenseToDelete(null);
+          } finally {
+            setIsDeletingExpense(false);
+          }
+        }}
+      />
     </div>
   );
 };

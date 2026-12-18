@@ -1789,10 +1789,10 @@ export function App() {
     return res;
   };
 
-  const handleDeleteReceipt = async (receiptId: string) => {
+  const handleDeleteReceipt = async (receiptId: string, reason?: string) => {
     // Optimistically remove receipt from UI list immediately so screen refreshes without delay
     setReceipts((prev) => prev.filter((r) => r.id !== receiptId && r.receiptNo !== receiptId));
-    const res = await api.deleteReceipt(receiptId);
+    const res = await api.deleteReceipt(receiptId, reason, activeRole);
     setReceipts((prev) => prev.filter((r) => r.id !== receiptId && r.receiptNo !== receiptId));
     if (res && res.studentId && res.updatedBalanceDue !== undefined) {
       setStudents((prev) =>
@@ -1911,8 +1911,8 @@ export function App() {
     });
     await loadAllData();
   };
-  const handleDeleteExpense = async (id: string) => {
-    await api.deleteExpense(id);
+  const handleDeleteExpense = async (id: string, reason?: string) => {
+    await api.deleteExpense(id, reason, activeRole);
     await loadAllData();
   };
 
@@ -1960,8 +1960,8 @@ export function App() {
     await loadAllData();
     return saved;
   };
-  const handleDeleteOtherIncome = async (id: string) => {
-    await api.deleteIncome(id);
+  const handleDeleteOtherIncome = async (id: string, reason?: string) => {
+    await api.deleteIncome(id, reason, activeRole);
     setOtherIncomes((prev) => prev.filter((i) => i.id !== id));
     patchCachedBootstrap((boot) => {
       if (Array.isArray(boot.otherIncomes)) {
@@ -2079,8 +2079,8 @@ export function App() {
     return applyContraVoucherResponse(res);
   };
 
-  const handleDeleteVoucher = async (id: string) => {
-    await api.deleteVoucher(id);
+  const handleDeleteVoucher = async (id: string, reason?: string) => {
+    await api.deleteVoucher(id, reason, activeRole);
     setVouchers((prev) => prev.filter((v) => v.id !== id));
     patchCachedBootstrap((boot) => {
       if (Array.isArray(boot.vouchers)) {

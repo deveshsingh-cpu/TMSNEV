@@ -225,6 +225,17 @@ export class SheetsDatabaseManager {
   private remoteSyncTimer: any = null;
   private explicitlyDeletedIds = new Set<string>();
   private recentlyRevertedStudentIds = new Set<string>();
+  private deletionAuditLog: Array<{
+    id: string;
+    entityType: 'Expense' | 'Receipt' | 'Income' | 'Voucher';
+    referenceNo?: string;
+    campus?: string;
+    amount?: number;
+    summary?: string;
+    reason: string;
+    deletedBy: string;
+    deletedAt: string;
+  }> = [];
 
   constructor() {
     this.initGoogleServiceAccount();
@@ -346,6 +357,9 @@ export class SheetsDatabaseManager {
                 .filter((x: string) => Boolean(x) && !/^WL-\d{4}-/i.test(x))
             );
           }
+          if (Array.isArray(parsed.deletionAuditLog)) {
+            this.deletionAuditLog = parsed.deletionAuditLog;
+          }
           if (!this.isGoogleConfigured) {
             this.ensureSeededRouteMembers();
           }
@@ -404,6 +418,7 @@ export class SheetsDatabaseManager {
         absenteeCalls: this.absenteeCalls,
         complaints: this.complaints,
         explicitlyDeletedIds: Array.from(this.explicitlyDeletedIds).slice(-1000),
+        deletionAuditLog: this.deletionAuditLog.slice(-400),
       };
       fs.writeFileSync(DB_SNAPSHOT_FILE, JSON.stringify(payload), 'utf-8');
     } catch (err) {
@@ -996,7 +1011,8 @@ export class SheetsDatabaseManager {
       const expenseNo = String(
         parsedObj?.expenseNo || colExpNo || `EXP-2611-${i.toString().padStart(3, '0')}`
       ).trim();
-      if (this.explicitlyDeletedIds.has(expenseNo)) continue;
+      // Only filter by expenseNo for legacy positional row IDs; never drop a live record whose persistent ID was never deleted
+      if (/^exp-row-/i.test(id) && this.explicitlyDeletedIds.has(expenseNo)) continue;
       seenIds.add(id);
 
       const rawMode = String(parsedObj?.paymentMode || row[7] || 'Cash').trim();
@@ -1133,7 +1149,7 @@ export class SheetsDatabaseManager {
       const cleanId = String(item.id).trim();
       if (!cleanId || this.explicitlyDeletedIds.has(cleanId)) return;
       const extra = extraUniqueKey ? String(extraUniqueKey(item) || '').trim() : '';
-      if (extra && this.explicitlyDeletedIds.has(extra)) return;
+      if (/-row-/i.test(cleanId) && extra && this.explicitlyDeletedIds.has(extra)) return;
       if (seenIds.has(cleanId)) return;
       if (extra && seenExtra.has(extra)) return;
       seenIds.add(cleanId);
@@ -1164,7 +1180,7 @@ export class SheetsDatabaseManager {
       const cleanId = String(item.id).trim();
       const cleanNo = String(item.receiptNo || '').trim();
       if (!cleanId || this.explicitlyDeletedIds.has(cleanId)) return;
-      if (cleanNo && this.explicitlyDeletedIds.has(cleanNo)) return;
+      if (/^rec-row-/i.test(cleanId) && cleanNo && this.explicitlyDeletedIds.has(cleanNo)) return;
       if (seenIds.has(cleanId)) {
         // Preserve real local data: attachment if primary only had placeholder
         if (
@@ -1261,7 +1277,7 @@ export class SheetsDatabaseManager {
       const cleanId = String(item.id).trim();
       const cleanNo = String(item.expenseNo || '').trim();
       if (!cleanId || this.explicitlyDeletedIds.has(cleanId)) return;
-      if (cleanNo && this.explicitlyDeletedIds.has(cleanNo)) return;
+      if (/^exp-row-/i.test(cleanId) && cleanNo && this.explicitlyDeletedIds.has(cleanNo)) return;
 
       if (seenIds.has(cleanId)) {
         if (typeof item.billPhoto === 'string' && item.billPhoto.startsWith('data:')) {
@@ -1274,7 +1290,11 @@ export class SheetsDatabaseManager {
       }
 
       let finalItem = item;
-      if (cleanNo && usedExpenseNos.has(cleanNo) && reassignOnNoCollision) {
+      const needsReassign =
+        cleanNo &&
+        ((usedExpenseNos.has(cleanNo) && reassignOnNoCollision) ||
+          this.explicitlyDeletedIds.has(cleanNo));
+      if (needsReassign) {
         const ymPrefix = cleanNo.slice(0, 9).startsWith('EXP-')
           ? cleanNo.slice(0, 9)
           : `EXP-${String(item.date || getIstDateTimeParts().dateStr).slice(2, 7).replace('-', '')}-`;
@@ -1286,7 +1306,11 @@ export class SheetsDatabaseManager {
           }
         }
         let candidate = `${ymPrefix}${seq.toString().padStart(3, '0')}`;
-        while (usedExpenseNos.has(candidate) || this.explicitlyDeletedIds.has(candidate)) {
+        while (
+          usedExpenseNos.has(candidate) ||
+          this.explicitlyDeletedIds.has(candidate) ||
+          this.explicitlyDeletedIds.has(`JV-${candidate}`)
+        ) {
           seq++;
           candidate = `${ymPrefix}${seq.toString().padStart(3, '0')}`;
         }
@@ -1354,7 +1378,7 @@ export class SheetsDatabaseManager {
       const cleanId = String(item.id).trim();
       const cleanNo = String(item.incomeNo || '').trim();
       if (!cleanId || this.explicitlyDeletedIds.has(cleanId)) return;
-      if (cleanNo && this.explicitlyDeletedIds.has(cleanNo)) return;
+      if (/^inc-row-/i.test(cleanId) && cleanNo && this.explicitlyDeletedIds.has(cleanNo)) return;
 
       if (seenIds.has(cleanId)) return;
 
@@ -1546,6 +1570,23 @@ export class SheetsDatabaseManager {
                 // ignore malformed JSON
               }
             }
+            const deletionAuditRow = schoolMastersRows.find(
+              r => Array.isArray(r) && String(r[0] || '').trim() === 'DeletionAudit_JSON'
+            );
+            if (deletionAuditRow && typeof deletionAuditRow[1] === 'string' && deletionAuditRow[1].trim().startsWith('[')) {
+              try {
+                const parsedAudit = JSON.parse(deletionAuditRow[1]);
+                if (Array.isArray(parsedAudit)) {
+                  const byKey = new Map<string, any>();
+                  for (const item of [...this.deletionAuditLog, ...parsedAudit]) {
+                    if (item && item.id) byKey.set(`${item.entityType}:${item.id}:${item.deletedAt || ''}`, item);
+                  }
+                  this.deletionAuditLog = Array.from(byKey.values()).slice(-400);
+                }
+              } catch {
+                // ignore malformed JSON
+              }
+            }
             if (!parsedJsonOk) {
               const classesRow = schoolMastersRows.find(r => Array.isArray(r) && String(r[0] || '').trim() === 'Classes');
               if (classesRow && classesRow.length > 1) {
@@ -1714,7 +1755,7 @@ export class SheetsDatabaseManager {
               remote.filter(
                 i =>
                   !this.explicitlyDeletedIds.has(String(i.id || '').trim()) &&
-                  (!i.incomeNo || !this.explicitlyDeletedIds.has(String(i.incomeNo).trim()))
+                  (!/^inc-row-/i.test(String(i.id || '')) || !i.incomeNo || !this.explicitlyDeletedIds.has(String(i.incomeNo).trim()))
               )
             );
       }
@@ -1741,7 +1782,9 @@ export class SheetsDatabaseManager {
         this.receipts = keepRecentLocalLedgers
           ? this.mergeReceiptsSafely(parsedReceipts, this.receipts, true)
           : parsedReceipts.filter(
-              r => !this.explicitlyDeletedIds.has(r.id) && !this.explicitlyDeletedIds.has(r.receiptNo)
+              r =>
+                !this.explicitlyDeletedIds.has(r.id) &&
+                (!/^rec-row-/i.test(String(r.id || '')) || !this.explicitlyDeletedIds.has(r.receiptNo))
             );
       }
       if ((tabMap.get('Fee_FollowUps') || []).length >= 1) {
@@ -1782,7 +1825,9 @@ export class SheetsDatabaseManager {
         this.vouchers = keepRecentLocalLedgers
           ? this.unionPermanentRecords(this.vouchers, remote, v => v.voucherNo)
           : remote.filter(
-              v => !this.explicitlyDeletedIds.has(v.id) && !this.explicitlyDeletedIds.has(v.voucherNo)
+              v =>
+                !this.explicitlyDeletedIds.has(v.id) &&
+                (!/^vch-row-/i.test(String(v.id || '')) || !this.explicitlyDeletedIds.has(v.voucherNo))
             );
       }
 
@@ -2575,6 +2620,7 @@ export class SheetsDatabaseManager {
               ),
             ],
             ['DeletedIds_JSON', JSON.stringify(Array.from(this.explicitlyDeletedIds).slice(-600))],
+            ['DeletionAudit_JSON', serializeBoundedJsonArray(this.deletionAuditLog)],
           ],
         },
         {
@@ -12054,14 +12100,31 @@ export class SheetsDatabaseManager {
       }
 
       const ymPrefix = `EXP-${new Date().toISOString().slice(2, 7).replace('-', '')}-`;
-      const maxSeq = this.expenses.reduce((max, e) => {
+      const usedExpNos = new Set(
+        this.expenses.map(e => String(e.expenseNo || '').trim()).filter(Boolean)
+      );
+      let maxSeq = this.expenses.reduce((max, e) => {
         const m = String(e.expenseNo || '').match(/EXP-\d{4}-(\d+)/);
         const n = m ? parseInt(m[1], 10) : 0;
         return n > max ? n : max;
       }, 0);
-      const expNo = `${ymPrefix}${Math.max(this.expenses.length + 1, maxSeq + 1)
-        .toString()
-        .padStart(3, '0')}`;
+      for (const delId of this.explicitlyDeletedIds) {
+        const m = String(delId || '').match(/^EXP-\d{4}-(\d+)$/);
+        if (m) {
+          const n = parseInt(m[1], 10);
+          if (!isNaN(n) && n > maxSeq) maxSeq = n;
+        }
+      }
+      let nextSeq = Math.max(this.expenses.length + 1, maxSeq + 1);
+      let expNo = `${ymPrefix}${nextSeq.toString().padStart(3, '0')}`;
+      while (
+        usedExpNos.has(expNo) ||
+        this.explicitlyDeletedIds.has(expNo) ||
+        this.explicitlyDeletedIds.has(`JV-${expNo}`)
+      ) {
+        nextSeq++;
+        expNo = `${ymPrefix}${nextSeq.toString().padStart(3, '0')}`;
+      }
       const matchedHead = this.expenseHeads.find(
         h => h.name.toLowerCase() === (data.category || '').toLowerCase()
       );
@@ -12479,8 +12542,15 @@ export class SheetsDatabaseManager {
     });
   }
 
-  public async deleteExpense(id: string) {
+  public async deleteExpense(
+    id: string,
+    audit?: { reason?: string; deletedBy?: string }
+  ) {
     return this.enqueueWrite(async () => {
+      const reason = String(audit?.reason || '').trim();
+      if (reason.length < 3) {
+        throw new Error('Deletion reason is mandatory (minimum 3 characters).');
+      }
       const target = this.expenses.find(e => e.id === id);
       if (id) this.explicitlyDeletedIds.add(String(id).trim());
       if (target) {
@@ -12496,6 +12566,17 @@ export class SheetsDatabaseManager {
         }
         this.removeExpenseLogbookEffects(target);
       }
+      this.deletionAuditLog.push({
+        id: String(target?.id || id),
+        entityType: 'Expense',
+        referenceNo: target?.expenseNo,
+        campus: target?.campus,
+        amount: target?.amount,
+        summary: target ? `${target.category} | ${target.vendorName} | ${target.date}` : undefined,
+        reason,
+        deletedBy: String(audit?.deletedBy || 'Admin').trim(),
+        deletedAt: new Date().toISOString(),
+      });
       this.expenses = this.expenses.filter(e => e.id !== id);
       if (target?.vehicleNumber && target.vehicleNumber !== 'General') {
         this.syncVehicleCurrentOdometer(target.vehicleNumber, target.vehicleId);
@@ -12826,8 +12907,19 @@ export class SheetsDatabaseManager {
           if (!isNaN(parsed) && parsed >= nextSeq) nextSeq = parsed + 1;
         }
       }
+      for (const delId of this.explicitlyDeletedIds) {
+        const cleanDel = String(delId || '').trim();
+        if (cleanDel.startsWith(ymPrefix)) {
+          const parsed = parseInt(cleanDel.slice(ymPrefix.length), 10);
+          if (!isNaN(parsed) && parsed >= nextSeq) nextSeq = parsed + 1;
+        }
+      }
       let incNo = `${ymPrefix}${nextSeq.toString().padStart(3, '0')}`;
-      while (usedNos.has(incNo) || this.explicitlyDeletedIds.has(incNo)) {
+      while (
+        usedNos.has(incNo) ||
+        this.explicitlyDeletedIds.has(incNo) ||
+        this.explicitlyDeletedIds.has(`JV-${incNo}`)
+      ) {
         nextSeq++;
         incNo = `${ymPrefix}${nextSeq.toString().padStart(3, '0')}`;
       }
@@ -12874,8 +12966,15 @@ export class SheetsDatabaseManager {
     });
   }
 
-  public async deleteIncome(id: string) {
+  public async deleteIncome(
+    id: string,
+    audit?: { reason?: string; deletedBy?: string }
+  ) {
     return this.enqueueWrite(async () => {
+      const reason = String(audit?.reason || '').trim();
+      if (reason.length < 3) {
+        throw new Error('Deletion reason is mandatory (minimum 3 characters).');
+      }
       const target = this.incomes.find(i => i.id === id);
       if (id) this.explicitlyDeletedIds.add(String(id).trim());
       if (target?.incomeNo) this.explicitlyDeletedIds.add(String(target.incomeNo).trim());
@@ -12897,11 +12996,24 @@ export class SheetsDatabaseManager {
         }
       }
 
+      this.deletionAuditLog.push({
+        id: String(target?.id || id),
+        entityType: 'Income',
+        referenceNo: target?.incomeNo,
+        campus: target?.campus,
+        amount: target?.amount,
+        summary: target ? `${target.incomeHeadName || target.headName || 'Other Income'} | ${target.name} | ${target.date}` : undefined,
+        reason,
+        deletedBy: String(audit?.deletedBy || 'Admin').trim(),
+        deletedAt: new Date().toISOString(),
+      });
+
       this.recalculateAllLedgerBalances();
       await this.syncTabsWithBoundedTimeout([
         'Other_Incomes',
         'Journal_Vouchers',
         'Chart_Of_Accounts',
+        'School_Masters',
       ]);
       return { success: true };
     });
@@ -13273,8 +13385,15 @@ export class SheetsDatabaseManager {
     });
   }
 
-  public async deleteVoucher(id: string): Promise<{ success: boolean; accounts: AccountHead[] }> {
+  public async deleteVoucher(
+    id: string,
+    audit?: { reason?: string; deletedBy?: string }
+  ): Promise<{ success: boolean; accounts: AccountHead[] }> {
     return this.enqueueWrite(async () => {
+      const reason = String(audit?.reason || '').trim();
+      if (reason.length < 3) {
+        throw new Error('Deletion reason is mandatory (minimum 3 characters).');
+      }
       const target = this.vouchers.find(v => v.id === id || v.voucherNo === id);
       if (!target) {
         throw new Error('Voucher not found.');
@@ -13288,9 +13407,20 @@ export class SheetsDatabaseManager {
       }
       if (target.id) this.explicitlyDeletedIds.add(String(target.id).trim());
       if (target.voucherNo) this.explicitlyDeletedIds.add(String(target.voucherNo).trim());
+      this.deletionAuditLog.push({
+        id: target.id,
+        entityType: 'Voucher',
+        referenceNo: target.voucherNo,
+        campus: target.campus,
+        amount: target.totalDebit,
+        summary: `${target.voucherType} | ${target.narration} | ${target.date}`,
+        reason,
+        deletedBy: String(audit?.deletedBy || 'Admin').trim(),
+        deletedAt: new Date().toISOString(),
+      });
       this.vouchers = this.vouchers.filter(v => v.id !== target.id && v.voucherNo !== target.voucherNo);
       this.recalculateAllLedgerBalances();
-      await this.syncTabsWithBoundedTimeout(['Journal_Vouchers', 'Chart_Of_Accounts']);
+      await this.syncTabsWithBoundedTimeout(['Journal_Vouchers', 'Chart_Of_Accounts', 'School_Masters']);
       return { success: true, accounts: this.accounts };
     });
   }
@@ -13647,8 +13777,15 @@ export class SheetsDatabaseManager {
     });
   }
 
-  public async deleteReceipt(id: string) {
+  public async deleteReceipt(
+    id: string,
+    audit?: { reason?: string; deletedBy?: string }
+  ) {
     return this.enqueueWrite(async () => {
+      const reason = String(audit?.reason || '').trim();
+      if (reason.length < 3) {
+        throw new Error('Deletion reason is mandatory (minimum 3 characters).');
+      }
       const targetId = String(id || '').trim();
       if (!targetId) {
         throw new Error('Receipt ID is required to delete a fee receipt.');
@@ -13672,6 +13809,17 @@ export class SheetsDatabaseManager {
       const [deleted] = this.receipts.splice(idx, 1);
       if (deleted.id) this.explicitlyDeletedIds.add(String(deleted.id).trim());
       if (deleted.receiptNo) this.explicitlyDeletedIds.add(String(deleted.receiptNo).trim());
+      this.deletionAuditLog.push({
+        id: deleted.id,
+        entityType: 'Receipt',
+        referenceNo: deleted.receiptNo,
+        campus: undefined,
+        amount: deleted.amount,
+        summary: `${deleted.studentName} (${deleted.admissionNo}) | ${deleted.paymentMode} | ${deleted.date}`,
+        reason,
+        deletedBy: String(audit?.deletedBy || 'Admin').trim(),
+        deletedAt: new Date().toISOString(),
+      });
       const netPaidDeleted = Number(deleted.amount) || 0;
       const lateFineDeleted = Number(deleted.lateFine ?? deleted.lateFineAmount) || 0;
       const discountDeleted = Number(deleted.discountAmount) || 0;

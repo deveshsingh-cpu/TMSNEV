@@ -747,7 +747,15 @@ apiRouter.post('/expenses/:id/approval', async (req: Request, res: Response) => 
 });
 apiRouter.delete('/expenses/:id', async (req: Request, res: Response) => {
   try {
-    const result = await sheetsDb.deleteExpense(req.params.id);
+    const reason = String(req.body?.reason ?? req.query?.reason ?? '').trim();
+    const deletedBy = String(
+      req.body?.deletedBy || req.headers['x-erp-user-role'] || 'Admin'
+    ).trim();
+    if (reason.length < 3) {
+      res.status(400).json({ error: 'Deletion reason is mandatory (minimum 3 characters).' });
+      return;
+    }
+    const result = await sheetsDb.deleteExpense(req.params.id, { reason, deletedBy });
     res.json(result);
   } catch (err: any) {
     res.status(400).json({ error: err.message });
@@ -988,7 +996,15 @@ apiRouter.post('/incomes', async (req: Request, res: Response) => {
 });
 apiRouter.delete('/incomes/:id', async (req: Request, res: Response) => {
   try {
-    const result = await sheetsDb.deleteIncome(req.params.id);
+    const reason = String(req.body?.reason ?? req.query?.reason ?? '').trim();
+    const deletedBy = String(
+      req.body?.deletedBy || req.headers['x-erp-user-role'] || 'Admin'
+    ).trim();
+    if (reason.length < 3) {
+      res.status(400).json({ error: 'Deletion reason is mandatory (minimum 3 characters).' });
+      return;
+    }
+    const result = await sheetsDb.deleteIncome(req.params.id, { reason, deletedBy });
     res.json(result);
   } catch (err: any) {
     res.status(400).json({ error: err.message });
@@ -1177,7 +1193,15 @@ apiRouter.post('/accounts/inter-campus-transfer', async (req: Request, res: Resp
 });
 apiRouter.delete('/vouchers/:id', async (req: Request, res: Response) => {
   try {
-    const result = await sheetsDb.deleteVoucher(req.params.id);
+    const reason = String(req.body?.reason ?? req.query?.reason ?? '').trim();
+    const deletedBy = String(
+      req.body?.deletedBy || req.headers['x-erp-user-role'] || 'Admin'
+    ).trim();
+    if (reason.length < 3) {
+      res.status(400).json({ error: 'Deletion reason is mandatory (minimum 3 characters).' });
+      return;
+    }
+    const result = await sheetsDb.deleteVoucher(req.params.id, { reason, deletedBy });
     res.json(result);
   } catch (err: any) {
     res.status(400).json({ error: err.message });
@@ -1219,7 +1243,15 @@ apiRouter.put('/receipts/:id/attachment', async (req: Request, res: Response) =>
 });
 apiRouter.delete('/receipts/:id', async (req: Request, res: Response) => {
   try {
-    const result = await sheetsDb.deleteReceipt(req.params.id);
+    const reason = String(req.body?.reason ?? req.query?.reason ?? '').trim();
+    const deletedBy = String(
+      req.body?.deletedBy || req.headers['x-erp-user-role'] || 'Admin'
+    ).trim();
+    if (reason.length < 3) {
+      res.status(400).json({ error: 'Deletion reason is mandatory (minimum 3 characters).' });
+      return;
+    }
+    const result = await sheetsDb.deleteReceipt(req.params.id, { reason, deletedBy });
     res.json(result);
   } catch (err: any) {
     res.status(400).json({ error: err.message });

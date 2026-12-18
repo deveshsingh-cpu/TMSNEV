@@ -30,6 +30,7 @@ import {
 } from '../../types/index.js';
 import { PrintExportToolbar, FilterPopover } from '../../utils/exportPrint.js';
 import { CameraCaptureModal } from '../modals/CameraCaptureModal.js';
+import { DeleteReasonModal } from '../common/DeleteReasonModal.js';
 import {
   LOG_BOOK_PHOTO_SLOTS,
   MORNING_INSPECTION_CHECKS,
@@ -72,7 +73,7 @@ interface VehiclesViewProps {
     }
   ) => Promise<any>;
   onSaveVehicle?: (data: Partial<Vehicle>) => Promise<any>;
-  onDeleteExpense?: (id: string) => Promise<any>;
+  onDeleteExpense?: (id: string, reason?: string) => Promise<any>;
 }
 
 function normalizeFleetSubTab(raw?: string): FleetSubTab {
@@ -154,6 +155,8 @@ export const VehiclesView: React.FC<VehiclesViewProps> = ({
   const [previewDocModal, setPreviewDocModal] = useState<{ title: string; url: string } | null>(
     null
   );
+  const [expenseToDelete, setExpenseToDelete] = useState<ExpenseRecord | null>(null);
+  const [isDeletingExpense, setIsDeletingExpense] = useState(false);
 
   // -------------------------------------------------------------------------
   // SUB-MODULE 1: DAILY LOG BOOK & LIVE CAMERA ENTRY STATE
@@ -1731,9 +1734,9 @@ export const VehiclesView: React.FC<VehiclesViewProps> = ({
                               <td className="py-3 px-3 text-right">
                                 <button
                                   type="button"
-                                  onClick={() => onDeleteExpense(exp.id)}
+                                  onClick={() => setExpenseToDelete(exp)}
                                   className="p-1.5 text-rose-600 hover:bg-rose-50 rounded-lg cursor-pointer"
-                                  title="Delete Vehicle Expense Record"
+                                  title="Delete Vehicle Expense Record (Reason Required)"
                                 >
                                   <Trash2 className="w-4 h-4" />
                                 </button>
@@ -3310,6 +3313,39 @@ export const VehiclesView: React.FC<VehiclesViewProps> = ({
           </div>
         </div>
       )}
+      <DeleteReasonModal
+        target={
+          expenseToDelete
+            ? {
+                entityType: 'Expense',
+                id: expenseToDelete.id,
+                referenceNo: expenseToDelete.expenseNo,
+                title: expenseToDelete.vendorName || expenseToDelete.narration || 'Vehicle Expense',
+                subtitle: `${expenseToDelete.category} (${expenseToDelete.vehicleNumber || 'General'})`,
+                date: expenseToDelete.date,
+                paymentMode: expenseToDelete.paymentMode,
+                amount: expenseToDelete.amount,
+                campus: expenseToDelete.campus === 'Jr' ? 'Junior (Jr)' : 'Senior (Sr)',
+                warningText:
+                  'Deleting this expense removes its linked journal voucher and logbook cost link.',
+              }
+            : null
+        }
+        isDeleting={isDeletingExpense}
+        onClose={() => {
+          if (!isDeletingExpense) setExpenseToDelete(null);
+        }}
+        onConfirm={async (reason) => {
+          if (!expenseToDelete || !onDeleteExpense) return;
+          setIsDeletingExpense(true);
+          try {
+            await onDeleteExpense(expenseToDelete.id, reason);
+            setExpenseToDelete(null);
+          } finally {
+            setIsDeletingExpense(false);
+          }
+        }}
+      />
     </div>
   );
 };

@@ -12,6 +12,7 @@ import {
 } from '../../types/index.js';
 import { PrintExportToolbar, FilterPopover, openHtmlPrintPreview } from '../../utils/exportPrint.js';
 import { readFileCompressed } from '../../utils/fileCompressor.js';
+import { DeleteReasonModal, DeleteTargetSummary } from '../common/DeleteReasonModal.js';
 import {
   normalizeCampus,
   formatCampusLabel,
@@ -67,12 +68,12 @@ interface AccountsViewProps {
   onSaveIncomeHead: (data: Partial<IncomeHead>) => Promise<IncomeHead>;
   onDeleteIncomeHead: (id: string) => Promise<void>;
   onAddIncome: (data: Omit<IncomeRecord, 'id' | 'incomeNo'>) => Promise<IncomeRecord>;
-  onDeleteIncome?: (id: string) => Promise<void>;
+  onDeleteIncome?: (id: string, reason?: string) => Promise<void>;
   onUpdateExpense?: (
     id: string,
     data: Partial<ExpenseRecord> & { removeBillPhoto?: boolean }
   ) => Promise<any>;
-  onDeleteExpense?: (id: string) => Promise<void>;
+  onDeleteExpense?: (id: string, reason?: string) => Promise<void>;
   onCreateVoucher: (data: Omit<JournalVoucher, 'id' | 'voucherNo' | 'totalDebit' | 'totalCredit' | 'status'>) => Promise<any>;
   onDepositCashToBank?: (data: {
     campus: 'Sr' | 'Jr';
@@ -104,7 +105,7 @@ interface AccountsViewProps {
     narration?: string;
     transferredBy?: string;
   }) => Promise<any>;
-  onDeleteVoucher?: (id: string) => Promise<void>;
+  onDeleteVoucher?: (id: string, reason?: string) => Promise<void>;
 }
 
 export const AccountsView: React.FC<AccountsViewProps> = ({
@@ -171,6 +172,8 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
     (e) => !e.approvalStatus || e.approvalStatus === 'Approved'
   );
   const [activeTab, setActiveTab] = useState<AccountsTabKey>(initialTab);
+  const [deleteTarget, setDeleteTarget] = useState<DeleteTargetSummary | null>(null);
+  const [isDeletingRecord, setIsDeletingRecord] = useState(false);
 
   useEffect(() => {
     setActiveTab(initialTab);
@@ -3395,9 +3398,22 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
                               {inc.sourceType === 'Other Income' ? (
                                 <button
                                   type="button"
-                                  onClick={() => onDeleteIncome?.(inc.id)}
+                                  onClick={() =>
+                                    setDeleteTarget({
+                                      entityType: 'Other Income',
+                                      id: inc.id,
+                                      referenceNo: inc.invoiceNo,
+                                      title: inc.name || 'Other Income',
+                                      subtitle: inc.incomeHead,
+                                      date: normalizeEntryDate(inc.date),
+                                      paymentMode: inc.toMode,
+                                      amount: inc.amount,
+                                      warningText:
+                                        'Deleting this income entry reverts its linked voucher and Cash/Bank balance.',
+                                    })
+                                  }
                                   className="p-1 text-rose-600 hover:bg-rose-50 rounded-md cursor-pointer"
-                                  title="Delete Other Income Record (Admin)"
+                                  title="Delete Other Income Record (Reason Required)"
                                 >
                                   <Trash2 className="w-3.5 h-3.5" />
                                 </button>
@@ -3496,9 +3512,25 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
                                 {onDeleteExpense && (
                                   <button
                                     type="button"
-                                    onClick={() => onDeleteExpense(exp.id)}
+                                    onClick={() =>
+                                      setDeleteTarget({
+                                        entityType: 'Expense',
+                                        id: exp.id,
+                                        referenceNo: exp.expenseNo,
+                                        title: exp.vendorName || exp.narration || 'Expense Entry',
+                                        subtitle: `${exp.category}${
+                                          exp.vehicleNumber ? ` (${exp.vehicleNumber})` : ''
+                                        }`,
+                                        date: normalizeEntryDate(exp.date),
+                                        paymentMode: exp.paymentMode,
+                                        amount: exp.amount,
+                                        campus: exp.campus === 'Jr' ? 'Junior (Jr)' : 'Senior (Sr)',
+                                        warningText:
+                                          'Deleting this expense removes its linked journal voucher and restores the Cash/Bank balance.',
+                                      })
+                                    }
                                     className="p-1 text-rose-600 hover:bg-rose-50 rounded-md cursor-pointer"
-                                    title="Delete Expense Record (Admin)"
+                                    title="Delete Expense Record (Reason Required)"
                                   >
                                     <Trash2 className="w-3.5 h-3.5" />
                                   </button>
@@ -3687,9 +3719,22 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
                               <td className="py-2 px-2.5 text-right">
                                 <button
                                   type="button"
-                                  onClick={() => onDeleteVoucher(v.id)}
+                                  onClick={() =>
+                                    setDeleteTarget({
+                                      entityType: 'Journal Voucher',
+                                      id: v.id,
+                                      referenceNo: v.voucherNo,
+                                      title: v.narration || v.voucherNo,
+                                      subtitle: v.voucherType,
+                                      date: normalizeEntryDate(v.date),
+                                      amount: amt,
+                                      campus: String(vCamp),
+                                      warningText:
+                                        'Deleting this transfer voucher reverts the Cash/Bank ledger movement.',
+                                    })
+                                  }
                                   className="p-1 text-rose-600 hover:bg-rose-50 rounded-md cursor-pointer"
-                                  title="Delete Contra Transfer Voucher (Admin)"
+                                  title="Delete Contra Transfer Voucher (Reason Required)"
                                 >
                                   <Trash2 className="w-3.5 h-3.5" />
                                 </button>
@@ -4182,9 +4227,24 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
                               {isAdmin && (
                                 <td className="py-3 px-3 text-right">
                                   <button
-                                    onClick={() => onDeleteIncome?.(inc.id)}
+                                    type="button"
+                                    onClick={() =>
+                                      setDeleteTarget({
+                                        entityType: 'Other Income',
+                                        id: inc.id,
+                                        referenceNo: inc.incomeNo,
+                                        title: inc.name || inc.receivedFrom || 'Other Income',
+                                        subtitle: inc.incomeHeadName || inc.headName || 'Other Income',
+                                        date: inc.date,
+                                        paymentMode: inc.receivedTo || inc.paymentMode || 'Cash',
+                                        amount: inc.amount,
+                                        campus: inc.campus === 'Jr' ? 'Junior (Jr)' : 'Senior (Sr)',
+                                        warningText:
+                                          'Deleting this income entry reverts its linked voucher and Cash/Bank balance.',
+                                      })
+                                    }
                                     className="p-1.5 text-rose-600 hover:bg-rose-50 rounded-lg cursor-pointer"
-                                    title="Delete Income Record"
+                                    title="Delete Income Record (Reason Required)"
                                   >
                                     <Trash2 className="w-4 h-4" />
                                   </button>
@@ -4253,9 +4313,22 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
                         {canDeleteVoucher && (
                           <button
                             type="button"
-                            onClick={() => onDeleteVoucher?.(vch.id)}
+                            onClick={() =>
+                              setDeleteTarget({
+                                entityType: 'Journal Voucher',
+                                id: vch.id,
+                                referenceNo: vch.voucherNo,
+                                title: vch.narration || vch.voucherNo,
+                                subtitle: vch.voucherType,
+                                date: vch.date,
+                                amount: vch.totalDebit,
+                                campus: `${vCamp} Campus`,
+                                warningText:
+                                  'Deleting this voucher reverts its debit/credit impact on ledger balances.',
+                              })
+                            }
                             className="p-1 text-rose-600 hover:bg-rose-50 rounded-md cursor-pointer"
-                            title="Delete Voucher (Admin)"
+                            title="Delete Voucher (Reason Required)"
                           >
                             <Trash2 className="w-3.5 h-3.5" />
                           </button>
@@ -4398,9 +4471,23 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
                           <td className="py-3 px-3 text-right">
                             <button
                               type="button"
-                              onClick={() => onDeleteExpense(exp.id)}
+                              onClick={() =>
+                                setDeleteTarget({
+                                  entityType: 'Expense',
+                                  id: exp.id,
+                                  referenceNo: exp.expenseNo,
+                                  title: exp.vendorName || exp.narration || 'Vehicle Expense',
+                                  subtitle: `${exp.category} (${exp.vehicleNumber || 'General'})`,
+                                  date: exp.date,
+                                  paymentMode: exp.paymentMode,
+                                  amount: exp.amount,
+                                  campus: exp.campus === 'Jr' ? 'Junior (Jr)' : 'Senior (Sr)',
+                                  warningText:
+                                    'Deleting this expense removes its linked journal voucher and restores the Cash/Bank balance.',
+                                })
+                              }
                               className="p-1.5 text-rose-600 hover:bg-rose-50 rounded-lg cursor-pointer"
-                              title="Delete Vehicle Expense Record (Admin)"
+                              title="Delete Vehicle Expense Record (Reason Required)"
                             >
                               <Trash2 className="w-4 h-4" />
                             </button>
@@ -6646,6 +6733,29 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
           </div>
         );
       })()}
+      <DeleteReasonModal
+        target={deleteTarget}
+        isDeleting={isDeletingRecord}
+        onClose={() => {
+          if (!isDeletingRecord) setDeleteTarget(null);
+        }}
+        onConfirm={async (reason) => {
+          if (!deleteTarget) return;
+          setIsDeletingRecord(true);
+          try {
+            if (deleteTarget.entityType === 'Expense' && onDeleteExpense) {
+              await onDeleteExpense(deleteTarget.id, reason);
+            } else if (deleteTarget.entityType === 'Other Income' && onDeleteIncome) {
+              await onDeleteIncome(deleteTarget.id, reason);
+            } else if (deleteTarget.entityType === 'Journal Voucher' && onDeleteVoucher) {
+              await onDeleteVoucher(deleteTarget.id, reason);
+            }
+            setDeleteTarget(null);
+          } finally {
+            setIsDeletingRecord(false);
+          }
+        }}
+      />
     </div>
   );
 };
