@@ -965,32 +965,24 @@ export const api = {
 
   getIncomeHeads: async (): Promise<IncomeHead[]> => {
     const res = await fetch('/api/income-heads');
-    return res.json();
+    return parseApiJson(res, 'Failed to load income heads');
   },
-  saveIncomeHead: async (data: { name: string; category?: string }): Promise<IncomeHead> => {
+  saveIncomeHead: async (data: { id?: string; name: string; category?: string; description?: string }): Promise<IncomeHead> => {
     const res = await fetch('/api/income-heads', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(data),
     });
-    if (!res.ok) {
-      const err = await res.json();
-      throw new Error(err.error || 'Failed to save income head');
-    }
-    return res.json();
+    return parseApiJson(res, 'Failed to save income head');
   },
   deleteIncomeHead: async (id: string) => {
-    const res = await fetch(`/api/income-heads/${id}`, { method: 'DELETE' });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.error || 'Cannot delete income head');
-    }
-    return res.json();
+    const res = await fetch(`/api/income-heads/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    return parseApiJson(res, 'Cannot delete income head');
   },
 
   getIncomes: async (): Promise<IncomeRecord[]> => {
     const res = await fetch('/api/incomes');
-    return res.json();
+    return parseApiJson(res, 'Failed to load income records');
   },
   addIncome: async (data: Omit<IncomeRecord, 'id' | 'incomeNo'>): Promise<IncomeRecord> => {
     const res = await fetch('/api/incomes', {
@@ -998,19 +990,11 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(data),
     });
-    if (!res.ok) {
-      const err = await res.json();
-      throw new Error(err.error || 'Failed to save income entry');
-    }
-    return res.json();
+    return parseApiJson(res, 'Failed to save income entry');
   },
   deleteIncome: async (id: string) => {
-    const res = await fetch(`/api/incomes/${id}`, { method: 'DELETE' });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.error || 'Failed to delete income');
-    }
-    return res.json();
+    const res = await fetch(`/api/incomes/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    return parseApiJson(res, 'Failed to delete income');
   },
 
   // Vehicle-Driver-Helper Assignments & Date History
@@ -1176,6 +1160,26 @@ export const api = {
       body: JSON.stringify(payload),
     });
     return parseApiJson(res, 'Failed to withdraw cash from bank');
+  },
+  recordInterCampusTransfer: async (payload: {
+    fromCampus: 'Sr' | 'Jr';
+    fromMode: 'Cash' | 'Bank';
+    toCampus: 'Sr' | 'Jr';
+    toMode: 'Cash' | 'Bank';
+    date?: string;
+    amount: number;
+    bankAccountName?: string;
+    referenceNo?: string;
+    narration?: string;
+    transferredBy?: string;
+    role?: string;
+  }): Promise<{ voucher: JournalVoucher; accounts: AccountHead[] }> => {
+    const res = await fetch('/api/accounts/inter-campus-transfer', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    return parseApiJson(res, 'Failed to record inter-campus balance transfer');
   },
   deleteVoucher: async (id: string): Promise<{ success: boolean; accounts: AccountHead[] }> => {
     const res = await fetch(`/api/vouchers/${encodeURIComponent(id)}`, {

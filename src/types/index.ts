@@ -939,6 +939,10 @@ export interface JournalVoucher {
   bankAccountName?: string;
   referenceNo?: string;
   depositedBy?: string;
+  transferFromCampus?: CampusId;
+  transferFromMode?: 'Cash' | 'Bank';
+  transferToCampus?: CampusId;
+  transferToMode?: 'Cash' | 'Bank';
   lines: {
     accountId: string;
     accountCode: string;

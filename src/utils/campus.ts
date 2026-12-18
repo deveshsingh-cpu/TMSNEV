@@ -489,45 +489,108 @@ export function matchesCampusFilter(
 }
 
 /**
+ * Returns true if a voucher applies to the requested campus filter ('all' | 'Sr' | 'Jr'),
+ * ensuring inter-campus transfers apply to both their source and destination campuses.
+ */
+export function voucherAppliesToCampusFilter(
+  voucher: Partial<JournalVoucher> | null | undefined,
+  filter: CampusFilter | string | null | undefined,
+  students?: Student[],
+  vehicles?: Vehicle[],
+  routes?: Route[]
+): boolean {
+  if (!voucher) return false;
+  const normFilter = normalizeCampus(filter);
+  if (!normFilter) return true; // 'all'
+  const fromCamp = normalizeCampus(voucher.transferFromCampus);
+  const toCamp = normalizeCampus(voucher.transferToCampus);
+  if (fromCamp || toCamp) {
+    return fromCamp === normFilter || toCamp === normFilter;
+  }
+  return matchesCampusFilter(getVoucherCampus(voucher, students, vehicles, routes), normFilter);
+}
+
+/**
  * Extracts Cash vs Bank/Online contra transfer deltas from a JournalVoucher.
  * Positive bankDelta & negative cashDelta -> Cash Deposited into Bank.
  * Positive cashDelta & negative bankDelta -> Cash Withdrawn from Bank.
+ * When transferFromCampus & transferToCampus are present on an Inter-Campus Contra Transfer,
+ * computes exact Cash & Bank/Online deltas scoped to targetCampusFilter ('all' | 'Sr' | 'Jr').
  */
-export function getVoucherCashBankContraEffect(voucher?: Partial<JournalVoucher> | null): {
+export function getVoucherCashBankContraEffect(
+  voucher?: Partial<JournalVoucher> | null,
+  targetCampusFilter: CampusFilter | string = 'all'
+): {
   isContra: boolean;
+  isInterCampusTransfer: boolean;
   cashDelta: number;
   bankDelta: number;
   cashDepositedToBank: number;
   cashWithdrawnFromBank: number;
+  interCampusTransferIn: number;
+  interCampusTransferOut: number;
 } {
+  const empty = {
+    isContra: false,
+    isInterCampusTransfer: false,
+    cashDelta: 0,
+    bankDelta: 0,
+    cashDepositedToBank: 0,
+    cashWithdrawnFromBank: 0,
+    interCampusTransferIn: 0,
+    interCampusTransferOut: 0,
+  };
   if (!voucher || voucher.status === 'Reversed') {
-    return {
-      isContra: false,
-      cashDelta: 0,
-      bankDelta: 0,
-      cashDepositedToBank: 0,
-      cashWithdrawnFromBank: 0,
-    };
-  }
-  const lines = Array.isArray(voucher.lines) ? voucher.lines : [];
-  if (lines.length === 0) {
-    return {
-      isContra: false,
-      cashDelta: 0,
-      bankDelta: 0,
-      cashDepositedToBank: 0,
-      cashWithdrawnFromBank: 0,
-    };
+    return empty;
   }
   const vNo = String(voucher.voucherNo || '');
   if (vNo.startsWith('JV-EXP-') || vNo.startsWith('JV-INC-')) {
+    return empty;
+  }
+
+  // Inter-Campus / Inter-Fund Transfer Voucher handling
+  const fromCamp = normalizeCampus(voucher.transferFromCampus);
+  const toCamp = normalizeCampus(voucher.transferToCampus);
+  if (fromCamp && toCamp && voucher.voucherType === 'Contra') {
+    const amt = Math.round((Number(voucher.totalDebit || voucher.totalCredit || 0) || 0) * 100) / 100;
+    if (amt <= 0) return empty;
+    const normTarget = normalizeCampus(targetCampusFilter);
+    const fromMode: 'Cash' | 'Bank' =
+      String(voucher.transferFromMode || '').toLowerCase() === 'cash' ? 'Cash' : 'Bank';
+    const toMode: 'Cash' | 'Bank' =
+      String(voucher.transferToMode || '').toLowerCase() === 'cash' ? 'Cash' : 'Bank';
+
+    let cashDelta = 0;
+    let bankDelta = 0;
+    let interCampusTransferOut = 0;
+    let interCampusTransferIn = 0;
+
+    if (!normTarget || normTarget === fromCamp) {
+      if (fromMode === 'Cash') cashDelta -= amt;
+      else bankDelta -= amt;
+      interCampusTransferOut += amt;
+    }
+    if (!normTarget || normTarget === toCamp) {
+      if (toMode === 'Cash') cashDelta += amt;
+      else bankDelta += amt;
+      interCampusTransferIn += amt;
+    }
+
     return {
-      isContra: false,
-      cashDelta: 0,
-      bankDelta: 0,
+      isContra: true,
+      isInterCampusTransfer: true,
+      cashDelta,
+      bankDelta,
       cashDepositedToBank: 0,
       cashWithdrawnFromBank: 0,
+      interCampusTransferIn,
+      interCampusTransferOut,
     };
+  }
+
+  const lines = Array.isArray(voucher.lines) ? voucher.lines : [];
+  if (lines.length === 0) {
+    return empty;
   }
 
   let cashDelta = 0;
@@ -555,13 +618,7 @@ export function getVoucherCashBankContraEffect(voucher?: Partial<JournalVoucher>
     Math.abs(cashDelta + bankDelta) < 0.01;
 
   if (!isExplicitContra && !isPureCashBankTransfer) {
-    return {
-      isContra: false,
-      cashDelta: 0,
-      bankDelta: 0,
-      cashDepositedToBank: 0,
-      cashWithdrawnFromBank: 0,
-    };
+    return empty;
   }
 
   const cashDepositedToBank =
@@ -571,10 +628,13 @@ export function getVoucherCashBankContraEffect(voucher?: Partial<JournalVoucher>
 
   return {
     isContra: true,
+    isInterCampusTransfer: false,
     cashDelta,
     bankDelta,
     cashDepositedToBank,
     cashWithdrawnFromBank,
+    interCampusTransferIn: 0,
+    interCampusTransferOut: 0,
   };
 }
 
@@ -600,6 +660,8 @@ export interface CampusFinancialSummary {
   expenseTotal: number;
   cashDepositedToBank: number;
   cashWithdrawnFromBank: number;
+  interCampusTransferIn: number;
+  interCampusTransferOut: number;
   netCashBalance: number;
   netOnlineBalance: number;
   netTotalBalance: number;
@@ -662,7 +724,7 @@ export function calculateCampusFinancials(
   );
 
   const scopedVouchers = vouchers.filter(
-    (v) => v && matchesCampusFilter(getVoucherCampus(v, students, vehicles, routes), resolvedFilter)
+    (v) => v && voucherAppliesToCampusFilter(v, resolvedFilter, students, vehicles, routes)
   );
 
   const isCashMode = (mode?: string) => (mode || '').toLowerCase() === 'cash';
@@ -706,13 +768,17 @@ export function calculateCampusFinancials(
   let contraBankDelta = 0;
   let cashDepositedToBank = 0;
   let cashWithdrawnFromBank = 0;
+  let interCampusTransferIn = 0;
+  let interCampusTransferOut = 0;
   for (const v of scopedVouchers) {
-    const eff = getVoucherCashBankContraEffect(v);
+    const eff = getVoucherCashBankContraEffect(v, resolvedFilter);
     if (eff.isContra) {
       contraCashDelta += eff.cashDelta;
       contraBankDelta += eff.bankDelta;
       cashDepositedToBank += eff.cashDepositedToBank;
       cashWithdrawnFromBank += eff.cashWithdrawnFromBank;
+      interCampusTransferIn += eff.interCampusTransferIn;
+      interCampusTransferOut += eff.interCampusTransferOut;
     }
   }
 
@@ -762,6 +828,8 @@ export function calculateCampusFinancials(
     expenseTotal,
     cashDepositedToBank,
     cashWithdrawnFromBank,
+    interCampusTransferIn,
+    interCampusTransferOut,
     netCashBalance,
     netOnlineBalance,
     netTotalBalance,

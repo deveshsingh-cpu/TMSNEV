@@ -1917,21 +1917,58 @@ export function App() {
   };
 
   const handleSaveIncomeHead = async (data: Partial<IncomeHead>) => {
-    const saved = await api.saveIncomeHead({ name: data.name || 'Other Income', category: data.category });
+    const saved = await api.saveIncomeHead({
+      id: data.id,
+      name: data.name || 'Other Income',
+      category: data.category,
+      description: data.description,
+    });
+    setIncomeHeads((prev) => {
+      const rest = prev.filter((h) => h.id !== saved.id && h.name.toLowerCase() !== saved.name.toLowerCase());
+      return [saved, ...rest];
+    });
+    patchCachedBootstrap((boot) => {
+      const prevH = Array.isArray(boot.incomeHeads) ? [...boot.incomeHeads] : [];
+      boot.incomeHeads = [
+        saved,
+        ...prevH.filter((h: IncomeHead) => h.id !== saved.id && h.name.toLowerCase() !== saved.name.toLowerCase()),
+      ];
+      return boot;
+    });
     await loadAllData();
     return saved;
   };
   const handleDeleteIncomeHead = async (id: string) => {
     await api.deleteIncomeHead(id);
+    setIncomeHeads((prev) => prev.filter((h) => h.id !== id));
+    patchCachedBootstrap((boot) => {
+      if (Array.isArray(boot.incomeHeads)) {
+        boot.incomeHeads = boot.incomeHeads.filter((h: IncomeHead) => h.id !== id);
+      }
+      return boot;
+    });
     await loadAllData();
   };
   const handleAddOtherIncome = async (data: Omit<IncomeRecord, 'id' | 'incomeNo'>) => {
     const saved = await api.addIncome(data);
+    setOtherIncomes((prev) => [saved, ...prev.filter((i) => i.id !== saved.id)]);
+    patchCachedBootstrap((boot) => {
+      const prevI = Array.isArray(boot.otherIncomes) ? [...boot.otherIncomes] : [];
+      boot.otherIncomes = [saved, ...prevI.filter((i: IncomeRecord) => i.id !== saved.id)];
+      return boot;
+    });
     await loadAllData();
     return saved;
   };
   const handleDeleteOtherIncome = async (id: string) => {
     await api.deleteIncome(id);
+    setOtherIncomes((prev) => prev.filter((i) => i.id !== id));
+    patchCachedBootstrap((boot) => {
+      if (Array.isArray(boot.otherIncomes)) {
+        boot.otherIncomes = boot.otherIncomes.filter((i: IncomeRecord) => i.id !== id);
+      }
+      return boot;
+    });
     await loadAllData();
   };
 
@@ -2014,6 +2051,28 @@ export function App() {
     depositedBy?: string;
   }) => {
     const res = await api.recordBankCashWithdrawal({
+      ...data,
+      role: activeRole,
+    });
+    return applyContraVoucherResponse(res);
+  };
+
+  const handleInterCampusTransfer = async (data: {
+    fromCampus: 'Sr' | 'Jr';
+    fromMode: 'Cash' | 'Bank';
+    toCampus: 'Sr' | 'Jr';
+    toMode: 'Cash' | 'Bank';
+    date?: string;
+    amount: number;
+    bankAccountName?: string;
+    referenceNo?: string;
+    narration?: string;
+    transferredBy?: string;
+  }) => {
+    if (!isAdmin) {
+      throw new Error('Access Denied: Only Admin can transfer funds between campuses.');
+    }
+    const res = await api.recordInterCampusTransfer({
       ...data,
       role: activeRole,
     });
@@ -2814,6 +2873,7 @@ export function App() {
                   onCreateVoucher={handleCreateVoucher}
                   onDepositCashToBank={isPrincipal ? undefined : handleDepositCashToBank}
                   onWithdrawFromBank={isPrincipal ? undefined : handleWithdrawBankToCash}
+                  onInterCampusTransfer={isAdmin ? handleInterCampusTransfer : undefined}
                   onDeleteVoucher={isAdmin ? handleDeleteVoucher : undefined}
                 />
               )}

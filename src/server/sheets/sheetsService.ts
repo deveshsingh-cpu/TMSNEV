@@ -1303,6 +1303,91 @@ export class SheetsDatabaseManager {
     return this.sortExpensesNewestFirst(out);
   }
 
+  private sortIncomesNewestFirst(list: IncomeRecord[]): IncomeRecord[] {
+    return [...list].sort((a, b) => {
+      const dateA = String(a?.date || '').trim().slice(0, 10);
+      const dateB = String(b?.date || '').trim().slice(0, 10);
+      if (dateA !== dateB) return dateB.localeCompare(dateA);
+
+      const numA = parseInt(String(a?.incomeNo || '').replace(/\D+/g, ''), 10) || 0;
+      const numB = parseInt(String(b?.incomeNo || '').replace(/\D+/g, ''), 10) || 0;
+      if (numA !== numB) return numB - numA;
+
+      return String(b?.id || '').localeCompare(String(a?.id || ''));
+    });
+  }
+
+  private mergeIncomeHeadsSafely(
+    primaryList: IncomeHead[],
+    secondaryList: IncomeHead[]
+  ): IncomeHead[] {
+    const out: IncomeHead[] = [];
+    const seenIds = new Set<string>();
+    const seenNames = new Set<string>();
+
+    const pushHead = (item: IncomeHead) => {
+      if (!item || !item.id || !item.name) return;
+      const cleanId = String(item.id).trim();
+      const cleanNameKey = String(item.name).trim().toLowerCase();
+      if (!cleanId || !cleanNameKey || this.explicitlyDeletedIds.has(cleanId)) return;
+      if (seenIds.has(cleanId) || seenNames.has(cleanNameKey)) return;
+      seenIds.add(cleanId);
+      seenNames.add(cleanNameKey);
+      out.push(item);
+    };
+
+    for (const item of primaryList) pushHead(item);
+    for (const item of secondaryList) pushHead(item);
+    return out;
+  }
+
+  private mergeIncomesSafely(
+    primaryList: IncomeRecord[],
+    secondaryList: IncomeRecord[]
+  ): IncomeRecord[] {
+    const out: IncomeRecord[] = [];
+    const seenIds = new Set<string>();
+    const usedIncomeNos = new Set<string>();
+
+    const pushIncome = (item: IncomeRecord, reassignOnNoCollision: boolean) => {
+      if (!item || !item.id) return;
+      const cleanId = String(item.id).trim();
+      const cleanNo = String(item.incomeNo || '').trim();
+      if (!cleanId || this.explicitlyDeletedIds.has(cleanId)) return;
+      if (cleanNo && this.explicitlyDeletedIds.has(cleanNo)) return;
+
+      if (seenIds.has(cleanId)) return;
+
+      let finalItem = item;
+      if (cleanNo && usedIncomeNos.has(cleanNo) && reassignOnNoCollision) {
+        const ymPrefix = cleanNo.slice(0, 9).startsWith('INC-')
+          ? cleanNo.slice(0, 9)
+          : `INC-${String(item.date || getIstDateTimeParts().dateStr).slice(2, 7).replace('-', '')}-`;
+        let seq = 1;
+        for (const existingNo of usedIncomeNos) {
+          if (existingNo.startsWith(ymPrefix)) {
+            const parsed = parseInt(existingNo.slice(ymPrefix.length), 10);
+            if (!isNaN(parsed) && parsed >= seq) seq = parsed + 1;
+          }
+        }
+        let candidate = `${ymPrefix}${seq.toString().padStart(3, '0')}`;
+        while (usedIncomeNos.has(candidate) || this.explicitlyDeletedIds.has(candidate)) {
+          seq++;
+          candidate = `${ymPrefix}${seq.toString().padStart(3, '0')}`;
+        }
+        finalItem = { ...item, incomeNo: candidate };
+      }
+
+      seenIds.add(cleanId);
+      if (finalItem.incomeNo) usedIncomeNos.add(String(finalItem.incomeNo).trim());
+      out.push(finalItem);
+    };
+
+    for (const item of primaryList) pushIncome(item, false);
+    for (const item of secondaryList) pushIncome(item, true);
+    return this.sortIncomesNewestFirst(out);
+  }
+
   private parseSystemUsersFromSheet(rows: any[][] | undefined | null): SystemUser[] {
     if (!Array.isArray(rows) || rows.length < 2) return [];
     const users: SystemUser[] = [];
@@ -1616,13 +1701,22 @@ export class SheetsDatabaseManager {
           : this.sortExpensesNewestFirst(remote.filter(e => !this.explicitlyDeletedIds.has(e.id)));
       }
       if ((tabMap.get('Income_Heads') || []).length >= 1) {
-        this.incomeHeads = this.parseRowsFromSheet<IncomeHead>(tabMap.get('Income_Heads'), true);
+        const remoteHeads = this.parseRowsFromSheet<IncomeHead>(tabMap.get('Income_Heads'), true);
+        this.incomeHeads = keepRecentLocalLedgers
+          ? this.mergeIncomeHeadsSafely(this.incomeHeads, remoteHeads)
+          : remoteHeads.filter(h => !this.explicitlyDeletedIds.has(String(h.id || '').trim()));
       }
       if ((tabMap.get('Other_Incomes') || []).length >= 1) {
         const remote = this.parseRowsFromSheet<IncomeRecord>(tabMap.get('Other_Incomes'), true);
         this.incomes = keepRecentLocalLedgers
-          ? this.unionPermanentRecords(this.incomes, remote, i => i.incomeNo)
-          : remote.filter(i => !this.explicitlyDeletedIds.has(i.id));
+          ? this.mergeIncomesSafely(this.incomes, remote)
+          : this.sortIncomesNewestFirst(
+              remote.filter(
+                i =>
+                  !this.explicitlyDeletedIds.has(String(i.id || '').trim()) &&
+                  (!i.incomeNo || !this.explicitlyDeletedIds.has(String(i.incomeNo).trim()))
+              )
+            );
       }
       if ((tabMap.get('Fee_Invoices') || []).length >= 1) {
         const remoteInvoices = this.parseInvoicesFromSheet(tabMap.get('Fee_Invoices'));
@@ -2222,6 +2316,17 @@ export class SheetsDatabaseManager {
     return this.flushToGoogleSheetsRemote(onlyTabs);
   }
 
+  private async syncTabsWithBoundedTimeout(onlyTabs: string[], maxWaitMs = 4500): Promise<void> {
+    try {
+      await Promise.race([
+        this.internalSyncToGoogleSheets(Boolean(process.env.VERCEL), onlyTabs).catch(() => undefined),
+        new Promise<void>(resolve => setTimeout(resolve, maxWaitMs)),
+      ]);
+    } catch {
+      // Non-fatal: local snapshot is already saved
+    }
+  }
+
   private scheduleBackgroundGoogleSheetsFlush(onlyTabs?: string[]) {
     if (!this.pendingRemoteSync) {
       this.pendingRemoteOnlyTabs = onlyTabs && onlyTabs.length > 0 ? new Set(onlyTabs) : null;
@@ -2268,6 +2373,7 @@ export class SheetsDatabaseManager {
       'Trip_Attendance',
       'Daily_Trips',
       'Expenses_Fuel_Ledger',
+      'Income_Heads',
       'Other_Incomes',
       'Journal_Vouchers',
       'Staff_Attendance',
@@ -2368,9 +2474,13 @@ export class SheetsDatabaseManager {
         const remoteExp = this.parseExpensesFromSheet(remoteMap.get('Expenses_Fuel_Ledger'), prevExpAttMap);
         this.expenses = this.mergeExpensesSafely(this.expenses, remoteExp);
       }
+      if (remoteMap.has('Income_Heads')) {
+        const remoteHeads = this.parseRowsFromSheet<IncomeHead>(remoteMap.get('Income_Heads'), true);
+        this.incomeHeads = this.mergeIncomeHeadsSafely(this.incomeHeads, remoteHeads);
+      }
       if (remoteMap.has('Other_Incomes')) {
         const remoteInc = this.parseRowsFromSheet<IncomeRecord>(remoteMap.get('Other_Incomes'), true);
-        this.incomes = this.unionPermanentRecords(this.incomes, remoteInc, i => i.incomeNo);
+        this.incomes = this.mergeIncomesSafely(this.incomes, remoteInc);
       }
       if (remoteMap.has('Journal_Vouchers')) {
         const remoteVch = this.parseRowsFromSheet<JournalVoucher>(remoteMap.get('Journal_Vouchers'), true);
@@ -11594,10 +11704,11 @@ export class SheetsDatabaseManager {
       e => e.approvalStatus !== 'Pending Approval' && e.approvalStatus !== 'Rejected'
     );
 
-    // Sum manual journal vouchers (excluding auto-generated JV-EXP-* expense vouchers so we never double-count)
+    // Sum manual journal vouchers (excluding auto-generated JV-EXP-* / JV-INC-* vouchers so we never double-count)
     const manualAdjustments = new Map<string, number>();
     for (const v of this.vouchers) {
-      if (String(v.voucherNo || '').startsWith('JV-EXP-')) continue;
+      const vNo = String(v.voucherNo || '');
+      if (vNo.startsWith('JV-EXP-') || vNo.startsWith('JV-INC-')) continue;
       for (const line of v.lines || []) {
         const acc = this.accounts.find(a => a.id === line.accountId);
         if (!acc) continue;
@@ -12534,20 +12645,138 @@ export class SheetsDatabaseManager {
     return this.incomeHeads;
   }
 
-  public async saveIncomeHead(data: { name: string; category?: string }): Promise<IncomeHead> {
+  private syncIncomeVoucher(record: IncomeRecord) {
+    const targetVoucherNo = `JV-${record.incomeNo}`;
+    const existingIdx = this.vouchers.findIndex(
+      v => (record.voucherId && v.id === record.voucherId) || v.voucherNo === targetVoucherNo
+    );
+
+    const isCash = (record.receivedTo || record.paymentMode || 'Cash') === 'Cash';
+    const debitAccountId = isCash ? 'acc-101' : 'acc-102';
+    const debitAccountCode = isCash ? '1010' : '1020';
+    const debitAccountName = isCash
+      ? 'Cash in Hand (Transport Counter)'
+      : 'State Bank of India - School Transport A/C';
+
+    const incAcc = this.accounts.find(a => a.id === 'acc-401' || a.code === '4010') || {
+      id: 'acc-401',
+      code: '4010',
+      name: 'Transport Fee & Operations Revenue',
+    };
+
+    const headName = record.incomeHeadName || record.headName || 'Other Income';
+    const payer = record.name || record.receivedFrom || record.partyName || 'General Payer';
+    const desc = record.description || record.narration || record.remarks || headName;
+    const campus = String(record.campus || 'Sr').trim().toLowerCase().startsWith('jr') ? 'Jr' : 'Sr';
+
+    this.explicitlyDeletedIds.delete(targetVoucherNo);
+
+    const updatedFields = {
+      voucherNo: targetVoucherNo,
+      date: record.date,
+      campus,
+      voucherType: 'Receipt' as const,
+      narration: `${headName} - ${desc} (From: ${payer})`,
+      status: 'Posted' as const,
+      totalDebit: record.amount,
+      totalCredit: record.amount,
+      createdBy: record.recordedBy,
+      partyName: payer,
+      referenceNo: record.invoiceNumber || record.referenceNo,
+      lines: [
+        {
+          accountId: debitAccountId,
+          accountCode: debitAccountCode,
+          accountName: debitAccountName,
+          debit: record.amount,
+          credit: 0,
+          partyName: payer,
+        },
+        {
+          accountId: incAcc.id,
+          accountCode: incAcc.code,
+          accountName: incAcc.name,
+          debit: 0,
+          credit: record.amount,
+          partyName: payer,
+        },
+      ],
+    };
+
+    if (existingIdx >= 0) {
+      const existing = this.vouchers[existingIdx];
+      this.explicitlyDeletedIds.delete(existing.id);
+      this.vouchers[existingIdx] = {
+        ...existing,
+        ...updatedFields,
+      };
+      record.voucherId = existing.id;
+      record.voucherNo = targetVoucherNo;
+    } else {
+      const vch: JournalVoucher = {
+        id: `vch-inc-${Date.now()}-${Math.floor(Math.random() * 100)}`,
+        ...updatedFields,
+      };
+      this.vouchers.unshift(vch);
+      record.voucherId = vch.id;
+      record.voucherNo = targetVoucherNo;
+    }
+  }
+
+  public async saveIncomeHead(data: {
+    id?: string;
+    name: string;
+    category?: string;
+    description?: string;
+  }): Promise<IncomeHead> {
     return this.enqueueWrite(async () => {
       const trimmed = data.name?.trim();
       if (!trimmed) throw new Error('Income Head name is required.');
+      const trimmedDesc = data.description?.trim() || undefined;
+
+      if (data.id) {
+        const existingById = this.incomeHeads.find(h => h.id === data.id);
+        if (existingById) {
+          const prevName = existingById.name;
+          existingById.name = trimmed;
+          if (data.category) existingById.category = data.category;
+          if (trimmedDesc !== undefined) existingById.description = trimmedDesc;
+          let renamedLinked = false;
+          if (prevName && prevName !== trimmed) {
+            for (const inc of this.incomes) {
+              if (inc.incomeHeadId === existingById.id || inc.incomeHeadName === prevName) {
+                inc.incomeHeadName = trimmed;
+                this.syncIncomeVoucher(inc);
+                renamedLinked = true;
+              }
+            }
+          }
+          await this.syncTabsWithBoundedTimeout(
+            renamedLinked
+              ? ['Income_Heads', 'Other_Incomes', 'Journal_Vouchers']
+              : ['Income_Heads']
+          );
+          return existingById;
+        }
+      }
+
       const existing = this.incomeHeads.find(h => h.name.toLowerCase() === trimmed.toLowerCase());
-      if (existing) return existing;
+      if (existing) {
+        if (data.category) existing.category = data.category;
+        if (trimmedDesc && !existing.description) existing.description = trimmedDesc;
+        await this.syncTabsWithBoundedTimeout(['Income_Heads']);
+        return existing;
+      }
+
       const head: IncomeHead = {
-        id: `ih-${Date.now()}`,
+        id: `ih-${Date.now()}-${Math.floor(Math.random() * 100)}`,
         name: trimmed,
         category: data.category || 'Indirect Income',
-        createdAt: new Date().toISOString().split('T')[0],
+        description: trimmedDesc,
+        createdAt: getIstDateTimeParts().dateStr,
       };
       this.incomeHeads.unshift(head);
-      await this.internalSyncToGoogleSheets();
+      await this.syncTabsWithBoundedTimeout(['Income_Heads']);
       return head;
     });
   }
@@ -12556,33 +12785,68 @@ export class SheetsDatabaseManager {
     return this.enqueueWrite(async () => {
       const head = this.incomeHeads.find(h => h.id === id);
       if (head) {
-        const linked = this.incomes.filter(i => i.incomeHeadId === head.id || i.incomeHeadName === head.name);
+        const linked = this.incomes.filter(
+          i => i.incomeHeadId === head.id || i.incomeHeadName === head.name
+        );
         if (linked.length > 0) {
-          throw new Error(`Cannot delete Income Head "${head.name}" because ${linked.length} income record(s) use it.`);
+          throw new Error(
+            `Cannot delete Income Head "${head.name}" because ${linked.length} income record(s) use it.`
+          );
         }
       }
+      if (id) this.explicitlyDeletedIds.add(String(id).trim());
       this.incomeHeads = this.incomeHeads.filter(h => h.id !== id);
-      await this.internalSyncToGoogleSheets();
+      await this.syncTabsWithBoundedTimeout(['Income_Heads', 'School_Masters']);
       return { success: true };
     });
   }
 
   public getIncomes() {
-    return this.incomes;
+    return this.sortIncomesNewestFirst(this.incomes);
   }
 
   public async addIncome(data: Omit<IncomeRecord, 'id' | 'incomeNo'>): Promise<IncomeRecord> {
     return this.enqueueWrite(async () => {
-      const incNo = `INC-${new Date().toISOString().slice(2, 7).replace('-', '')}-${(this.incomes.length + 1).toString().padStart(3, '0')}`;
-      const mode = data.receivedTo || data.paymentMode || 'Cash';
-      const payer = data.name || data.receivedFrom || data.partyName || 'General Payer';
-      const desc = data.description || data.narration || data.remarks || '';
-      const invRef = data.invoiceNumber || data.referenceNo || incNo;
+      const amt = Math.round((Number(data.amount) || 0) * 100) / 100;
+      if (!Number.isFinite(amt) || amt <= 0) {
+        throw new Error('Income amount must be greater than ₹0.');
+      }
+      const istToday = getIstDateTimeParts().dateStr;
+      const entryDate = /^\d{4}-\d{2}-\d{2}$/.test(String(data.date || '').trim())
+        ? String(data.date).trim()
+        : istToday;
+      const ymPrefix = `INC-${entryDate.slice(2, 7).replace('-', '')}-`;
+      const usedNos = new Set(
+        this.incomes.map(i => String(i.incomeNo || '').trim()).filter(Boolean)
+      );
+      let nextSeq = 1;
+      for (const no of usedNos) {
+        if (no.startsWith(ymPrefix)) {
+          const parsed = parseInt(no.slice(ymPrefix.length), 10);
+          if (!isNaN(parsed) && parsed >= nextSeq) nextSeq = parsed + 1;
+        }
+      }
+      let incNo = `${ymPrefix}${nextSeq.toString().padStart(3, '0')}`;
+      while (usedNos.has(incNo) || this.explicitlyDeletedIds.has(incNo)) {
+        nextSeq++;
+        incNo = `${ymPrefix}${nextSeq.toString().padStart(3, '0')}`;
+      }
+
+      const modeRaw = String(data.receivedTo || data.paymentMode || 'Cash').trim();
+      const mode: 'Cash' | 'UPI' | 'Bank' =
+        modeRaw.toLowerCase() === 'upi' ? 'UPI' : modeRaw.toLowerCase() === 'bank' ? 'Bank' : 'Cash';
+      const payer = String(data.name || data.receivedFrom || data.partyName || '').trim() || 'General Payer';
+      const desc = String(data.description || data.narration || data.remarks || '').trim();
+      const invRef = String(data.invoiceNumber || data.referenceNo || incNo).trim();
+      const campus: 'Sr' | 'Jr' =
+        String(data.campus || '').trim().toLowerCase().startsWith('jr') ? 'Jr' : 'Sr';
+
       const record: IncomeRecord = {
         ...data,
-        id: `inc-${Date.now()}`,
+        id: `inc-${Date.now()}-${Math.floor(Math.random() * 100)}`,
         incomeNo: incNo,
-        date: data.date || new Date().toISOString().split('T')[0],
+        date: entryDate,
+        campus,
         incomeHeadName: data.incomeHeadName || data.headName || 'Other Income',
         name: payer,
         receivedFrom: payer,
@@ -12592,19 +12856,20 @@ export class SheetsDatabaseManager {
         referenceNo: invRef,
         description: desc,
         narration: desc,
-        amount: Number(data.amount) || 0,
+        amount: amt,
         recordedBy: data.recordedBy || 'Admin',
       };
+
       this.incomes.unshift(record);
+      this.incomes = this.sortIncomesNewestFirst(this.incomes);
+      this.syncIncomeVoucher(record);
+      this.recalculateAllLedgerBalances();
 
-      // Update Cash or Bank account & Income account
-      const debitAccountId = record.paymentMode === 'Cash' ? 'acc-101' : 'acc-102';
-      const debitAcc = this.accounts.find(a => a.id === debitAccountId);
-      if (debitAcc) debitAcc.balance += record.amount;
-      const incAcc = this.accounts.find(a => a.id === 'acc-401');
-      if (incAcc) incAcc.balance += record.amount;
-
-      await this.internalSyncToGoogleSheets();
+      await this.syncTabsWithBoundedTimeout([
+        'Other_Incomes',
+        'Journal_Vouchers',
+        'Chart_Of_Accounts',
+      ]);
       return record;
     });
   }
@@ -12615,7 +12880,29 @@ export class SheetsDatabaseManager {
       if (id) this.explicitlyDeletedIds.add(String(id).trim());
       if (target?.incomeNo) this.explicitlyDeletedIds.add(String(target.incomeNo).trim());
       this.incomes = this.incomes.filter(i => i.id !== id);
-      await this.internalSyncToGoogleSheets();
+
+      if (target) {
+        const linkedVoucherNo = `JV-${target.incomeNo}`;
+        const linkedVoucher = this.vouchers.find(
+          v => (target.voucherId && v.id === target.voucherId) || v.voucherNo === linkedVoucherNo
+        );
+        if (linkedVoucher) {
+          if (linkedVoucher.id) this.explicitlyDeletedIds.add(String(linkedVoucher.id).trim());
+          if (linkedVoucher.voucherNo) {
+            this.explicitlyDeletedIds.add(String(linkedVoucher.voucherNo).trim());
+          }
+          this.vouchers = this.vouchers.filter(
+            v => v.id !== linkedVoucher.id && v.voucherNo !== linkedVoucher.voucherNo
+          );
+        }
+      }
+
+      this.recalculateAllLedgerBalances();
+      await this.syncTabsWithBoundedTimeout([
+        'Other_Incomes',
+        'Journal_Vouchers',
+        'Chart_Of_Accounts',
+      ]);
       return { success: true };
     });
   }
@@ -12744,7 +13031,7 @@ export class SheetsDatabaseManager {
         );
       }
 
-      const todayStr = new Date().toISOString().split('T')[0];
+      const todayStr = getIstDateTimeParts().dateStr;
       const requestedDate = String(data.date || '').trim();
       const isIsoDate = /^\d{4}-\d{2}-\d{2}$/.test(requestedDate);
       const transferDate = data.role === 'Admin' && isIsoDate ? requestedDate : todayStr;
@@ -12835,7 +13122,7 @@ export class SheetsDatabaseManager {
 
       this.vouchers.unshift(voucher);
       this.recalculateAllLedgerBalances();
-      await this.internalSyncToGoogleSheets(false, ['Journal_Vouchers', 'Chart_Of_Accounts']);
+      await this.syncTabsWithBoundedTimeout(['Journal_Vouchers', 'Chart_Of_Accounts']);
       return { voucher, accounts: this.accounts };
     });
   }
@@ -12866,20 +13153,144 @@ export class SheetsDatabaseManager {
     return this.recordCashBankContraTransfer('withdrawal', data);
   }
 
+  public async recordInterCampusBalanceTransfer(data: {
+    fromCampus: 'Sr' | 'Jr' | string;
+    fromMode: 'Cash' | 'Bank' | string;
+    toCampus: 'Sr' | 'Jr' | string;
+    toMode: 'Cash' | 'Bank' | string;
+    date?: string;
+    amount: number;
+    bankAccountName?: string;
+    referenceNo?: string;
+    narration?: string;
+    transferredBy?: string;
+    role?: string;
+  }): Promise<{ voucher: JournalVoucher; accounts: AccountHead[] }> {
+    return this.enqueueWrite(async () => {
+      if (data.role !== 'Admin') {
+        throw new Error('Access Denied: Only Admin can transfer balances between campuses.');
+      }
+      const amt = Math.round((Number(data.amount) || 0) * 100) / 100;
+      if (!Number.isFinite(amt) || amt <= 0) {
+        throw new Error('Transfer amount must be greater than ₹0.');
+      }
+
+      const fromCampus: 'Sr' | 'Jr' =
+        String(data.fromCampus || '').trim().toLowerCase().startsWith('jr') ? 'Jr' : 'Sr';
+      const toCampus: 'Sr' | 'Jr' =
+        String(data.toCampus || '').trim().toLowerCase().startsWith('jr') ? 'Jr' : 'Sr';
+      const fromMode: 'Cash' | 'Bank' =
+        String(data.fromMode || '').trim().toLowerCase() === 'cash' ? 'Cash' : 'Bank';
+      const toMode: 'Cash' | 'Bank' =
+        String(data.toMode || '').trim().toLowerCase() === 'cash' ? 'Cash' : 'Bank';
+
+      if (fromCampus === toCampus && fromMode === toMode) {
+        throw new Error(
+          'Source and destination campus/mode cannot be identical. Please choose a different destination campus or fund mode.'
+        );
+      }
+
+      const todayStr = getIstDateTimeParts().dateStr;
+      const requestedDate = String(data.date || '').trim();
+      const isIsoDate = /^\d{4}-\d{2}-\d{2}$/.test(requestedDate);
+      const transferDate = isIsoDate ? requestedDate : todayStr;
+
+      const cashAcc = this.accounts.find(a => a.id === 'acc-101' || a.code === '1010') || {
+        id: 'acc-101',
+        code: '1010',
+        name: 'Cash in Hand (Transport Counter)',
+      };
+      const bankAcc = this.accounts.find(a => a.id === 'acc-102' || a.code === '1020') || {
+        id: 'acc-102',
+        code: '1020',
+        name: 'State Bank of India - School Transport A/C',
+      };
+
+      const bankAccountName = String(data.bankAccountName || '').trim() || bankAcc.name;
+      const referenceNo = String(data.referenceNo || '').trim();
+      const handledBy = String(data.transferredBy || data.role || 'Admin').trim();
+      const customNote = String(data.narration || '').trim();
+
+      const dateToken = transferDate.replace(/-/g, '');
+      const existingSeq = this.vouchers.filter(v =>
+        String(v.voucherNo || '').startsWith(`XFER-${dateToken}`)
+      ).length;
+      const voucherNo = `XFER-${dateToken}-${String(existingSeq + 1).padStart(3, '0')}-${Math.floor(10 + Math.random() * 90)}`;
+
+      const fromModeLabel = fromMode === 'Cash' ? 'Cash' : 'Online / Bank';
+      const toModeLabel = toMode === 'Cash' ? 'Cash' : 'Online / Bank';
+      const defaultNarration = `Inter-Campus Balance Transfer: ${fromCampus} Campus (${fromModeLabel}) ➔ ${toCampus} Campus (${toModeLabel})${
+        referenceNo ? ` • Ref/Chq: ${referenceNo}` : ''
+      }`;
+
+      const destAcc = toMode === 'Cash' ? cashAcc : bankAcc;
+      const srcAcc = fromMode === 'Cash' ? cashAcc : bankAcc;
+
+      const voucher: JournalVoucher = {
+        id: `vch-xfer-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+        voucherNo,
+        date: transferDate,
+        campus: fromCampus,
+        voucherType: 'Contra',
+        narration: customNote || defaultNarration,
+        status: 'Posted',
+        totalDebit: amt,
+        totalCredit: amt,
+        createdBy: handledBy,
+        approvedBy: handledBy,
+        partyName: `${fromCampus} (${fromModeLabel}) ➔ ${toCampus} (${toModeLabel})`,
+        bankAccountName: fromMode === 'Bank' || toMode === 'Bank' ? bankAccountName : undefined,
+        referenceNo: referenceNo || undefined,
+        depositedBy: handledBy,
+        transferFromCampus: fromCampus,
+        transferFromMode: fromMode,
+        transferToCampus: toCampus,
+        transferToMode: toMode,
+        lines: [
+          {
+            accountId: destAcc.id,
+            accountCode: destAcc.code,
+            accountName: destAcc.name,
+            debit: amt,
+            credit: 0,
+            partyName: `${toCampus} Campus ${toMode === 'Cash' ? 'Cash Counter' : bankAccountName}`,
+          },
+          {
+            accountId: srcAcc.id,
+            accountCode: srcAcc.code,
+            accountName: srcAcc.name,
+            debit: 0,
+            credit: amt,
+            partyName: `${fromCampus} Campus ${fromMode === 'Cash' ? 'Cash Counter' : bankAccountName}`,
+          },
+        ],
+      };
+
+      this.vouchers.unshift(voucher);
+      this.recalculateAllLedgerBalances();
+      await this.syncTabsWithBoundedTimeout(['Journal_Vouchers', 'Chart_Of_Accounts']);
+      return { voucher, accounts: this.accounts };
+    });
+  }
+
   public async deleteVoucher(id: string): Promise<{ success: boolean; accounts: AccountHead[] }> {
     return this.enqueueWrite(async () => {
       const target = this.vouchers.find(v => v.id === id || v.voucherNo === id);
       if (!target) {
         throw new Error('Voucher not found.');
       }
-      if (String(target.voucherNo || '').startsWith('JV-EXP-')) {
+      const vNo = String(target.voucherNo || '');
+      if (vNo.startsWith('JV-EXP-')) {
         throw new Error('Linked expense vouchers must be deleted from the Expenses ledger.');
+      }
+      if (vNo.startsWith('JV-INC-')) {
+        throw new Error('Linked other-income vouchers must be deleted from the Other Income ledger.');
       }
       if (target.id) this.explicitlyDeletedIds.add(String(target.id).trim());
       if (target.voucherNo) this.explicitlyDeletedIds.add(String(target.voucherNo).trim());
       this.vouchers = this.vouchers.filter(v => v.id !== target.id && v.voucherNo !== target.voucherNo);
       this.recalculateAllLedgerBalances();
-      await this.internalSyncToGoogleSheets(false, ['Journal_Vouchers', 'Chart_Of_Accounts']);
+      await this.syncTabsWithBoundedTimeout(['Journal_Vouchers', 'Chart_Of_Accounts']);
       return { success: true, accounts: this.accounts };
     });
   }

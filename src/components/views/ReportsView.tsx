@@ -226,8 +226,15 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
   });
 
   const contraBankTransfers = vouchers
-    .map((v) => ({ voucher: v, effect: getVoucherCashBankContraEffect(v) }))
-    .filter(({ effect }) => effect.isContra && (effect.cashDepositedToBank > 0 || effect.cashWithdrawnFromBank > 0))
+    .map((v) => ({ voucher: v, effect: getVoucherCashBankContraEffect(v, 'all') }))
+    .filter(
+      ({ effect }) =>
+        effect.isContra &&
+        (effect.cashDepositedToBank > 0 ||
+          effect.cashWithdrawnFromBank > 0 ||
+          effect.interCampusTransferIn > 0 ||
+          effect.interCampusTransferOut > 0)
+    )
     .sort((a, b) => String(b.voucher.date || '').localeCompare(String(a.voucher.date || '')));
 
   const financialLedgerRows = [

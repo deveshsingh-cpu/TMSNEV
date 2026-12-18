@@ -1127,6 +1127,54 @@ apiRouter.post('/accounts/bank-withdrawal', async (req: Request, res: Response) 
     res.status(400).json({ error: err.message });
   }
 });
+apiRouter.post('/accounts/inter-campus-transfer', async (req: Request, res: Response) => {
+  try {
+    const headerRole = String(req.headers['x-erp-user-role'] || '').trim();
+    const bodyRole = String(req.body?.role || '').trim();
+    const effectiveRole = headerRole || bodyRole;
+    if (effectiveRole !== 'Admin') {
+      res.status(403).json({
+        error: 'Access Denied: Only Admin can transfer funds between campuses.',
+      });
+      return;
+    }
+    const {
+      fromCampus,
+      fromMode,
+      toCampus,
+      toMode,
+      date,
+      amount,
+      bankAccountName,
+      referenceNo,
+      narration,
+      transferredBy,
+    } = req.body || {};
+    const numericAmount = Number(amount);
+    if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
+      res.status(400).json({ error: 'Please enter a valid positive transfer amount.' });
+      return;
+    }
+    const result = await sheetsDb.recordInterCampusBalanceTransfer({
+      fromCampus,
+      fromMode,
+      toCampus,
+      toMode,
+      date,
+      amount: numericAmount,
+      bankAccountName,
+      referenceNo,
+      narration,
+      transferredBy,
+      role: effectiveRole,
+    });
+    res.json(result);
+  } catch (err: any) {
+    const msg = err?.message || 'Failed to record inter-campus balance transfer.';
+    const status = msg.startsWith('Access Denied') ? 403 : 400;
+    res.status(status).json({ error: msg });
+  }
+});
 apiRouter.delete('/vouchers/:id', async (req: Request, res: Response) => {
   try {
     const result = await sheetsDb.deleteVoucher(req.params.id);
