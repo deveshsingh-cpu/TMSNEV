@@ -205,6 +205,7 @@ export const VehiclesView: React.FC<VehiclesViewProps> = ({
 
   // Inspection / Photo Lightbox for existing logbook rows
   const [inspectingRow, setInspectingRow] = useState<ReconciledLogBookRow | null>(null);
+  const [zoomedPhoto, setZoomedPhoto] = useState<{ label: string; url: string } | null>(null);
 
   const selectedVehicle = useMemo(
     () => vehicles.find((v) => v.id === selectedVehicleId) || vehicles[0],
@@ -1410,13 +1411,21 @@ export const VehiclesView: React.FC<VehiclesViewProps> = ({
                               <span className="mx-1 text-slate-300">·</span>
                               <span
                                 className={`font-semibold ${
-                                  row.photoCount > 0 ? 'text-slate-900' : 'text-slate-400'
+                                  row.photoCount > 0
+                                    ? 'text-slate-900'
+                                    : row.unrecoverablePhotoCount > 0
+                                    ? 'text-amber-700'
+                                    : 'text-slate-400'
                                 }`}
                               >
-                                {row.photoCount}/6 Photos
+                                {row.photoCount > 0
+                                  ? `${row.photoCount}/6 Photos`
+                                  : row.unrecoverablePhotoCount > 0
+                                  ? `0/6 Saved`
+                                  : `0/6 Photos`}
                               </span>
                             </div>
-                            {(row.photoCount > 0 || row.hasAnyChecklist) && (
+                            {(row.photoCount > 0 || row.unrecoverablePhotoCount > 0 || row.hasAnyChecklist) && (
                               <button
                                 type="button"
                                 onClick={() => setInspectingRow(row)}
@@ -2731,22 +2740,42 @@ export const VehiclesView: React.FC<VehiclesViewProps> = ({
                 <h4 className="font-bold text-slate-900 text-sm mb-2.5">
                   Captured Verification Photos ({inspectingRow.photoCount} / 6)
                 </h4>
+                {inspectingRow.unrecoverablePhotoCount > 0 && inspectingRow.photoCount === 0 && (
+                  <div className="mb-3 p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs">
+                    This inspection was recorded before cloud photo storage was enabled for the Daily Log Book, so its photo files were not saved. All newly captured inspections will save and display photos permanently across devices.
+                  </div>
+                )}
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
                   {LOG_BOOK_PHOTO_SLOTS.map((slot) => {
                     const url = inspectingRow.log[slot.key];
+                    const isUnstoredLegacy = url === '[ATTACHMENT_STORED]';
+                    const isViewable = Boolean(url) && !isUnstoredLegacy;
                     return (
                       <div
                         key={slot.key}
                         className="border border-slate-200 rounded-xl p-2.5 space-y-2 bg-slate-50/50"
                       >
                         <div className="font-bold text-slate-800">{slot.label}</div>
-                        {url && url !== '[ATTACHMENT_STORED]' ? (
-                          <div className="aspect-[4/3] rounded-lg overflow-hidden border border-slate-200 bg-slate-950">
+                        {isViewable && url ? (
+                          <button
+                            type="button"
+                            onClick={() => setZoomedPhoto({ label: slot.label, url })}
+                            className="group relative block w-full aspect-[4/3] rounded-lg overflow-hidden border border-slate-200 bg-slate-950 cursor-pointer"
+                            title="Tap to enlarge photo"
+                          >
                             <img
                               src={url}
                               alt={slot.label}
-                              className="w-full h-full object-cover"
+                              loading="lazy"
+                              className="w-full h-full object-cover group-hover:scale-[1.02] transition-transform"
                             />
+                            <span className="absolute bottom-2 right-2 px-2 py-0.5 rounded bg-slate-900/75 text-white text-[10px] font-semibold">
+                              Tap to Zoom
+                            </span>
+                          </button>
+                        ) : isUnstoredLegacy ? (
+                          <div className="aspect-[4/3] rounded-lg border border-dashed border-amber-300 bg-amber-50/50 px-3 text-center flex items-center justify-center text-amber-800 text-[11px] font-medium">
+                            Not saved (captured before photo storage fix)
                           </div>
                         ) : (
                           <div className="aspect-[4/3] rounded-lg border border-dashed border-slate-300 flex items-center justify-center text-slate-400">
@@ -2758,6 +2787,36 @@ export const VehiclesView: React.FC<VehiclesViewProps> = ({
                   })}
                 </div>
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {zoomedPhoto && (
+        <div
+          className="fixed inset-0 z-[60] bg-slate-950/90 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => setZoomedPhoto(null)}
+        >
+          <div
+            className="relative max-w-4xl w-full bg-slate-900 rounded-2xl overflow-hidden border border-slate-700 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-4 py-3 border-b border-slate-800 flex items-center justify-between text-white">
+              <span className="text-sm font-bold">{zoomedPhoto.label}</span>
+              <button
+                type="button"
+                onClick={() => setZoomedPhoto(null)}
+                className="p-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-slate-800 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="p-2 bg-black flex items-center justify-center max-h-[82vh]">
+              <img
+                src={zoomedPhoto.url}
+                alt={zoomedPhoto.label}
+                className="max-w-full max-h-[78vh] object-contain rounded-lg"
+              />
             </div>
           </div>
         </div>

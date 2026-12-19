@@ -106,7 +106,7 @@ apiRouter.get('/attachments/warning-letter/:id', (req: Request, res: Response) =
   sendDataUrlAttachment(res, sheetsDb.getWarningLetterAttachmentRaw(req.params.id));
 });
 
-apiRouter.get('/attachments/logbook/:id/:slot', (req: Request, res: Response) => {
+apiRouter.get('/attachments/logbook/:id/:slot', async (req: Request, res: Response) => {
   const allowedSlots = new Set([
     'odometerPhoto',
     'exteriorFrontPhoto',
@@ -118,7 +118,16 @@ apiRouter.get('/attachments/logbook/:id/:slot', (req: Request, res: Response) =>
   if (!allowedSlots.has(req.params.slot)) {
     return res.status(400).json({ error: 'Invalid photo slot.' });
   }
-  sendDataUrlAttachment(res, sheetsDb.getOdometerPhotoRaw(req.params.id, req.params.slot as any));
+  let raw = sheetsDb.getOdometerPhotoRaw(req.params.id, req.params.slot as any);
+  if (!raw) {
+    try {
+      await sheetsDb.ensureInitialized(true);
+      raw = sheetsDb.getOdometerPhotoRaw(req.params.id, req.params.slot as any);
+    } catch {
+      // ignore transient refresh failure
+    }
+  }
+  sendDataUrlAttachment(res, raw);
 });
 
 // 1. Google Sheets Connection & Diagnostic Status
@@ -706,7 +715,7 @@ apiRouter.post('/students/:id/previous-dues', async (req: Request, res: Response
 // 6. 24-Hour Daily Log Book (No shift needed)
 apiRouter.get('/odometer', (req: Request, res: Response) => {
   const { vehicleId } = req.query as { vehicleId?: string };
-  res.json(sheetsDb.getOdometerLogs(vehicleId));
+  res.json(sheetsDb.getLiteOdometerLogs(vehicleId));
 });
 apiRouter.post('/odometer', async (req: Request, res: Response) => {
   try {

@@ -209,6 +209,7 @@ export interface ReconciledLogBookRow {
   fuelRateUsed?: number;
   isEstimatedFuelQty?: boolean;
   photoCount: number;
+  unrecoverablePhotoCount: number;
   checklistCount: number;
   hasAnyChecklist: boolean;
 }
@@ -403,7 +404,13 @@ export function buildReconciledLogBookRows(
       isEstimatedFuelQty = true;
     }
 
-    const photoCount = LOG_BOOK_PHOTO_SLOTS.filter((slot) => Boolean(log[slot.key])).length;
+    const photoCount = LOG_BOOK_PHOTO_SLOTS.filter((slot) => {
+      const val = log[slot.key];
+      return typeof val === 'string' && val.length > 0 && val !== '[ATTACHMENT_STORED]';
+    }).length;
+    const unrecoverablePhotoCount = LOG_BOOK_PHOTO_SLOTS.filter(
+      (slot) => log[slot.key] === '[ATTACHMENT_STORED]'
+    ).length;
 
     const checklistValues = [
       log.cleanOutside,
@@ -444,6 +451,7 @@ export function buildReconciledLogBookRows(
       fuelRateUsed: resolvedRate > 0 ? resolvedRate : undefined,
       isEstimatedFuelQty,
       photoCount,
+      unrecoverablePhotoCount,
       checklistCount,
       hasAnyChecklist,
     };

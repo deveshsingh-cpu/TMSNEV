@@ -71,6 +71,15 @@ export const ALL_ERP_SHEET_TABS = [
   'System_Users',
 ] as const;
 
+const LOG_BOOK_PHOTO_SHEET_COLS: { slot: LogBookPhotoSlot; col1: string; col2: string }[] = [
+  { slot: 'odometerPhoto', col1: '_PHOTO_ODOMETER_1', col2: '_PHOTO_ODOMETER_2' },
+  { slot: 'exteriorFrontPhoto', col1: '_PHOTO_FRONT_1', col2: '_PHOTO_FRONT_2' },
+  { slot: 'exteriorLhsPhoto', col1: '_PHOTO_LHS_1', col2: '_PHOTO_LHS_2' },
+  { slot: 'exteriorRhsPhoto', col1: '_PHOTO_RHS_1', col2: '_PHOTO_RHS_2' },
+  { slot: 'exteriorBackPhoto', col1: '_PHOTO_BACK_1', col2: '_PHOTO_BACK_2' },
+  { slot: 'insidePhoto', col1: '_PHOTO_INSIDE_1', col2: '_PHOTO_INSIDE_2' },
+];
+
 export interface SheetsConnectionStatus {
   isConfigured: boolean;
   isConnected: boolean;
@@ -1075,6 +1084,142 @@ export class SheetsDatabaseManager {
     return results;
   }
 
+  private buildOdometerPhotoMap(
+    logs: OdometerLog[]
+  ): Map<string, Partial<Record<LogBookPhotoSlot, string>>> {
+    const map = new Map<string, Partial<Record<LogBookPhotoSlot, string>>>();
+    for (const log of logs) {
+      if (!log?.id) continue;
+      const slotData: Partial<Record<LogBookPhotoSlot, string>> = {};
+      let hasAny = false;
+      for (const slot of LOG_BOOK_PHOTO_SLOTS) {
+        const val = log[slot.key];
+        if (typeof val === 'string' && val.startsWith('data:')) {
+          slotData[slot.key] = val;
+          hasAny = true;
+        }
+      }
+      if (hasAny) {
+        map.set(log.id, slotData);
+      }
+    }
+    return map;
+  }
+
+  private parseOdometerLogsFromSheet(
+    rows: any[][] | undefined | null,
+    prevPhotoMap?: Map<string, Partial<Record<LogBookPhotoSlot, string>>>
+  ): OdometerLog[] {
+    if (!Array.isArray(rows) || rows.length < 2) return [];
+    const headers = rows[0].map((h: any) => String(h || '').trim());
+    const jsonColIdx = headers.indexOf('_JSON') >= 0 ? headers.indexOf('_JSON') : 12;
+    const photoColIndices = LOG_BOOK_PHOTO_SHEET_COLS.map((cfg) => ({
+      slot: cfg.slot,
+      idx1: headers.indexOf(cfg.col1),
+      idx2: headers.indexOf(cfg.col2),
+    }));
+
+    const results: OdometerLog[] = [];
+    const seenIds = new Set<string>();
+
+    for (let i = 1; i < rows.length; i++) {
+      const row = rows[i];
+      if (!Array.isArray(row) || row.length === 0) continue;
+      const colId = String(row[0] || '').trim();
+      const colDate = String(row[1] || '').trim();
+      const colVeh = String(row[2] || '').trim();
+      if (!colId && !colDate && !colVeh) continue;
+
+      let parsedObj: Partial<OdometerLog> | null = null;
+      const rawJson = row[jsonColIdx];
+      if (typeof rawJson === 'string' && rawJson.trim().startsWith('{')) {
+        try {
+          const p = JSON.parse(rawJson);
+          if (p && typeof p === 'object') {
+            parsedObj = p;
+          }
+        } catch {
+          parsedObj = null;
+        }
+      }
+
+      const id = String(parsedObj?.id || colId || `odo-row-${i}`).trim();
+      if (!id || seenIds.has(id) || this.explicitlyDeletedIds.has(id)) continue;
+      seenIds.add(id);
+
+      const merged: OdometerLog = {
+        ...(parsedObj as any),
+        id,
+        date: String(parsedObj?.date || colDate || '').trim(),
+        vehicleNumber: String(parsedObj?.vehicleNumber || colVeh || '').trim(),
+        driverName: String(parsedObj?.driverName || row[3] || '').trim(),
+        startOdometer: Number(parsedObj?.startOdometer ?? row[4] ?? 0) || 0,
+        endOdometer: Number(parsedObj?.endOdometer ?? row[5] ?? 0) || 0,
+        tripKm: Number(parsedObj?.tripKm ?? row[6] ?? 0) || 0,
+        fuelLitresAdded: Number(parsedObj?.fuelLitresAdded ?? row[7] ?? 0) || 0,
+        fuelCost: Number(parsedObj?.fuelCost ?? row[8] ?? 0) || 0,
+        neatnessChecked:
+          parsedObj?.neatnessChecked !== undefined
+            ? Boolean(parsedObj.neatnessChecked)
+            : String(row[9] || '').trim().toLowerCase() === 'yes',
+        defectsReported: String(parsedObj?.defectsReported ?? row[10] ?? '').trim() || undefined,
+        recordedBy: String(parsedObj?.recordedBy || row[11] || 'Transport Staff').trim(),
+      };
+
+      const cachedPhotos = prevPhotoMap?.get(id);
+      for (const pCol of photoColIndices) {
+        let stitched = '';
+        if (pCol.idx1 >= 0 && row.length > pCol.idx1) {
+          stitched += String(row[pCol.idx1] || '');
+        }
+        if (pCol.idx2 >= 0 && row.length > pCol.idx2) {
+          stitched += String(row[pCol.idx2] || '');
+        }
+        if (stitched.startsWith('data:')) {
+          merged[pCol.slot] = stitched;
+        } else {
+          const currVal = merged[pCol.slot];
+          if ((!currVal || currVal === '[ATTACHMENT_STORED]') && cachedPhotos?.[pCol.slot]) {
+            merged[pCol.slot] = cachedPhotos[pCol.slot];
+          }
+        }
+      }
+
+      results.push(merged);
+    }
+
+    return results;
+  }
+
+  private mergeOdometerLogsSafely(
+    primaryList: OdometerLog[],
+    secondaryList: OdometerLog[]
+  ): OdometerLog[] {
+    const secondaryById = new Map<string, OdometerLog>();
+    for (const item of secondaryList) {
+      if (item?.id) secondaryById.set(String(item.id).trim(), item);
+    }
+    const mergedPrimary = primaryList.map((item) => {
+      const other = secondaryById.get(String(item.id || '').trim());
+      if (!other) return item;
+      let cloned: OdometerLog | null = null;
+      for (const slot of LOG_BOOK_PHOTO_SLOTS) {
+        const currVal = item[slot.key];
+        const otherVal = other[slot.key];
+        if (
+          (!currVal || currVal === '[ATTACHMENT_STORED]') &&
+          typeof otherVal === 'string' &&
+          otherVal.startsWith('data:')
+        ) {
+          if (!cloned) cloned = { ...item };
+          cloned[slot.key] = otherVal;
+        }
+      }
+      return cloned || item;
+    });
+    return this.unionPermanentRecords(mergedPrimary, secondaryList);
+  }
+
   private parseAttendanceFromSheet(rows: any[][] | undefined | null): TripAttendanceRecord[] {
     if (!Array.isArray(rows) || rows.length < 2) return [];
     const headers = rows[0].map((h: any) => String(h || '').trim());
@@ -1690,40 +1835,13 @@ export class SheetsDatabaseManager {
           : remote;
       }
       if ((tabMap.get('Daily_Log_Book_24H') || []).length >= 1) {
-        const prevPhotoMap = new Map<string, Partial<Record<LogBookPhotoSlot, string>>>();
-        for (const oldLog of this.odometerLogs) {
-          const slotData: Partial<Record<LogBookPhotoSlot, string>> = {};
-          let hasAny = false;
-          for (const slot of LOG_BOOK_PHOTO_SLOTS) {
-            const val = oldLog[slot.key];
-            if (typeof val === 'string' && val.startsWith('data:')) {
-              slotData[slot.key] = val;
-              hasAny = true;
-            }
-          }
-          if (hasAny && oldLog.id) {
-            prevPhotoMap.set(oldLog.id, slotData);
-          }
-        }
-        const remote = this.parseRowsFromSheet<OdometerLog>(tabMap.get('Daily_Log_Book_24H'), true).map(
-          (row) => {
-            const cachedPhotos = prevPhotoMap.get(row.id);
-            if (!cachedPhotos) return row;
-            const merged: OdometerLog = { ...row };
-            for (const slot of LOG_BOOK_PHOTO_SLOTS) {
-              const currVal = merged[slot.key];
-              if (
-                cachedPhotos[slot.key] &&
-                (!currVal || currVal === '[ATTACHMENT_STORED]')
-              ) {
-                merged[slot.key] = cachedPhotos[slot.key];
-              }
-            }
-            return merged;
-          }
+        const prevPhotoMap = this.buildOdometerPhotoMap(this.odometerLogs);
+        const remote = this.parseOdometerLogsFromSheet(
+          tabMap.get('Daily_Log_Book_24H'),
+          prevPhotoMap
         );
         this.odometerLogs = keepRecentLocalLedgers
-          ? this.unionPermanentRecords(this.odometerLogs, remote)
+          ? this.mergeOdometerLogsSafely(this.odometerLogs, remote)
           : remote;
       }
       if ((tabMap.get('Driver_Fuel_Advances') || []).length >= 1) {
@@ -2110,6 +2228,18 @@ export class SheetsDatabaseManager {
     return e;
   }
 
+  private toLiteOdometerLog(o: OdometerLog): OdometerLog {
+    let cloned: OdometerLog | null = null;
+    for (const slot of LOG_BOOK_PHOTO_SLOTS) {
+      const val = o[slot.key];
+      if (typeof val === 'string' && val.startsWith('data:')) {
+        if (!cloned) cloned = { ...o };
+        cloned[slot.key] = `/api/attachments/logbook/${encodeURIComponent(o.id)}/${slot.key}?v=${val.length}`;
+      }
+    }
+    return cloned || o;
+  }
+
   public getBootstrapSnapshot(options?: { includeAttendance?: boolean; recentAttendanceDays?: number }) {
     if (Date.now() - this.lastMaintenanceRunAt > 60000) {
       this.lastMaintenanceRunAt = Date.now();
@@ -2142,17 +2272,7 @@ export class SheetsDatabaseManager {
       return w;
     });
 
-    const liteOdometerLogs = this.getOdometerLogs().map(o => {
-      let cloned: OdometerLog | null = null;
-      for (const slot of LOG_BOOK_PHOTO_SLOTS) {
-        const val = o[slot.key];
-        if (typeof val === 'string' && val.startsWith('data:')) {
-          if (!cloned) cloned = { ...o };
-          cloned[slot.key] = `/api/attachments/logbook/${encodeURIComponent(o.id)}/${slot.key}?v=${val.length}`;
-        }
-      }
-      return cloned || o;
-    });
+    const liteOdometerLogs = this.getOdometerLogs().map(o => this.toLiteOdometerLog(o));
 
     const includeAttendance = options?.includeAttendance !== false;
     const recentDays =
@@ -2433,6 +2553,7 @@ export class SheetsDatabaseManager {
       'Fee_Invoices',
       'Trip_Attendance',
       'Daily_Trips',
+      'Daily_Log_Book_24H',
       'Expenses_Fuel_Ledger',
       'Income_Heads',
       'Other_Incomes',
@@ -2523,6 +2644,14 @@ export class SheetsDatabaseManager {
       if (remoteMap.has('Daily_Trips')) {
         const remoteTrips = this.parseRowsFromSheet<DailyTrip>(remoteMap.get('Daily_Trips'), true);
         this.trips = this.unionPermanentRecords(this.trips, remoteTrips);
+      }
+      if (remoteMap.has('Daily_Log_Book_24H')) {
+        const prevPhotoMap = this.buildOdometerPhotoMap(this.odometerLogs);
+        const remoteLogs = this.parseOdometerLogsFromSheet(
+          remoteMap.get('Daily_Log_Book_24H'),
+          prevPhotoMap
+        );
+        this.odometerLogs = this.mergeOdometerLogsSafely(this.odometerLogs, remoteLogs);
       }
       if (remoteMap.has('Expenses_Fuel_Ledger')) {
         const prevExpAttMap = new Map<string, string>();
@@ -2945,7 +3074,12 @@ export class SheetsDatabaseManager {
         {
           range: 'Daily_Log_Book_24H!A1',
           values: [
-            ['Log ID', 'Date (24H)', 'Vehicle Reg', 'Driver Name', 'Start Odometer (Km)', 'End Odometer (Km)', 'Daily Run (Km)', 'Fuel Added (L)', 'Fuel Cost (INR)', 'Neatness Checked', 'Remarks / Linked Expense', 'Recorded By', '_JSON'],
+            [
+              'Log ID', 'Date (24H)', 'Vehicle Reg', 'Driver Name', 'Start Odometer (Km)',
+              'End Odometer (Km)', 'Daily Run (Km)', 'Fuel Added (L)', 'Fuel Cost (INR)',
+              'Neatness Checked', 'Remarks / Linked Expense', 'Recorded By', '_JSON',
+              ...LOG_BOOK_PHOTO_SHEET_COLS.flatMap(c => [c.col1, c.col2]),
+            ],
             ...this.odometerLogs.map(o => [
               o.id,
               o.date,
@@ -2963,6 +3097,13 @@ export class SheetsDatabaseManager {
                 o,
                 LOG_BOOK_PHOTO_SLOTS.map(s => s.key)
               ),
+              ...LOG_BOOK_PHOTO_SHEET_COLS.flatMap((cfg) => {
+                const rawVal = o[cfg.slot];
+                const rawAtt =
+                  typeof rawVal === 'string' && rawVal.startsWith('data:') ? rawVal : '';
+                if (!rawAtt || rawAtt.length > 88000) return ['', ''];
+                return [rawAtt.slice(0, 44000), rawAtt.slice(44000, 88000)];
+              }),
             ]),
           ],
         },
@@ -11572,6 +11713,10 @@ export class SheetsDatabaseManager {
     return this.odometerLogs;
   }
 
+  public getLiteOdometerLogs(vehicleId?: string) {
+    return this.getOdometerLogs(vehicleId).map(o => this.toLiteOdometerLog(o));
+  }
+
   public async recordOdometerEntry(entry: Omit<OdometerLog, 'id'> & { reading?: number }): Promise<OdometerLog> {
     return this.enqueueWrite(async () => {
       const vehicle = this.vehicles.find(v => v.id === entry.vehicleId || v.registrationNumber === entry.vehicleNumber);
@@ -11697,8 +11842,19 @@ export class SheetsDatabaseManager {
         this.postApprovedExpenseSideEffects(fuelExpRecord, true);
       }
 
-      await this.internalSyncToGoogleSheets();
-      return newLog;
+      const tabsToSync = ['Daily_Log_Book_24H', 'Vehicles_Master'];
+      if (newLog.fuelCost && newLog.fuelCost > 0) {
+        tabsToSync.push('Expenses_Fuel_Ledger', 'Journal_Vouchers', 'Chart_Of_Accounts');
+      }
+      try {
+        await Promise.race([
+          this.internalSyncToGoogleSheets(true, tabsToSync),
+          new Promise<void>(resolve => setTimeout(resolve, 14000)),
+        ]);
+      } catch {
+        // Non-fatal: local snapshot saved
+      }
+      return this.toLiteOdometerLog(newLog);
     });
   }
 
@@ -12232,7 +12388,7 @@ export class SheetsDatabaseManager {
             'Vehicles_Master',
             'Daily_Log_Book_24H',
           ]),
-          new Promise<void>(resolve => setTimeout(resolve, 9500)),
+          new Promise<void>(resolve => setTimeout(resolve, 14000)),
         ]);
       } catch {
         // Non-fatal: local snapshot saved

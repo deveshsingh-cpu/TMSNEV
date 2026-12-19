@@ -206,30 +206,48 @@ export const CameraCaptureModal: React.FC<CameraCaptureModalProps> = ({
     const video = videoRef.current;
     if (!video || !video.videoWidth || !video.videoHeight) return;
 
-    const maxWidth = 720;
-    const scale = Math.min(1, maxWidth / video.videoWidth);
-    const width = Math.max(320, Math.round(video.videoWidth * scale));
-    const height = Math.max(240, Math.round(video.videoHeight * scale));
+    const renderStampedCanvas = (targetMaxWidth: number) => {
+      const scale = Math.min(1, targetMaxWidth / video.videoWidth);
+      const width = Math.max(320, Math.round(video.videoWidth * scale));
+      const height = Math.max(240, Math.round(video.videoHeight * scale));
 
-    const canvas = document.createElement('canvas');
-    canvas.width = width;
-    canvas.height = height;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return null;
 
-    ctx.drawImage(video, 0, 0, width, height);
+      ctx.drawImage(video, 0, 0, width, height);
 
-    // Subtle verification stamp strip at bottom
+      // Subtle verification stamp strip at bottom
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.78)';
+      ctx.fillRect(0, height - 26, width, 26);
+      ctx.fillStyle = '#f8fafc';
+      ctx.font = 'bold 11px monospace';
+      ctx.fillText(stampText, 10, height - 9, width - 20);
+      return canvas;
+    };
+
     const now = new Date();
     const { dateStr, timeWithSecondsStr, iso } = getIstDateTimeParts(now);
     const stampText = `${vehicleLabel ? `${vehicleLabel} · ` : ''}${title} · ${dateStr} ${timeWithSecondsStr} IST`;
-    ctx.fillStyle = 'rgba(15, 23, 42, 0.78)';
-    ctx.fillRect(0, height - 26, width, 26);
-    ctx.fillStyle = '#f8fafc';
-    ctx.font = 'bold 11px monospace';
-    ctx.fillText(stampText, 10, height - 9, width - 20);
 
-    const dataUrl = canvas.toDataURL('image/jpeg', 0.65);
+    let canvas = renderStampedCanvas(720);
+    if (!canvas) return;
+
+    let dataUrl = canvas.toDataURL('image/jpeg', 0.65);
+    const qualities = [0.56, 0.48, 0.4];
+    for (const q of qualities) {
+      if (dataUrl.length <= 42000) break;
+      dataUrl = canvas.toDataURL('image/jpeg', q);
+    }
+    if (dataUrl.length > 78000) {
+      const smaller = renderStampedCanvas(560);
+      if (smaller) {
+        dataUrl = smaller.toDataURL('image/jpeg', 0.46);
+      }
+    }
+
     setCapturedPreview(dataUrl);
     setCapturedIso(iso);
     stopCamera();
