@@ -140,6 +140,8 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
   const [removeExistingBill, setRemoveExistingBill] = useState(false);
   const [expenseFormError, setExpenseFormError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const submitInFlightRef = useRef(false);
+  const pendingClientReqIdRef = useRef<string>('');
   const [expenseToDelete, setExpenseToDelete] = useState<ExpenseRecord | null>(null);
   const [isDeletingExpense, setIsDeletingExpense] = useState(false);
   const [previewBill, setPreviewBill] = useState<{ title: string; url: string } | null>(null);
@@ -508,6 +510,7 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
 
   const handleAddSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitInFlightRef.current || isSubmitting) return;
     setExpenseFormError(null);
     if (!amount || Number(amount) <= 0) {
       setExpenseFormError('Amount must be greater than ₹0.');
@@ -515,6 +518,7 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
     }
 
     try {
+      submitInFlightRef.current = true;
       setIsSubmitting(true);
       const selectedVehObj = vehicles.find((v) => v.registrationNumber === vehicleNumber);
       const targetCamp = lockedCampus || expenseCampus;
@@ -579,6 +583,9 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
           approvalStatus: editApprovalStatus,
         });
       } else {
+        if (!pendingClientReqIdRef.current) {
+          pendingClientReqIdRef.current = `exp-req-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        }
         await onAddExpense({
           date: isAdmin ? expenseDate : todayStr,
           campus: targetCamp,
@@ -609,7 +616,9 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
           narration: narration.trim() || `${category} expenditure (${targetCamp} Campus)`,
           recordedBy: `${currentRole} (${targetCamp} Campus)`,
           requiresApproval: categoryNeedsApproval,
+          clientRequestId: pendingClientReqIdRef.current,
         });
+        pendingClientReqIdRef.current = '';
       }
       if (
         onUpdateConfig &&
@@ -650,6 +659,7 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
       console.error('Failed to save expense:', err);
       setExpenseFormError(err?.message || 'Failed to save expense bill. Please try again.');
     } finally {
+      submitInFlightRef.current = false;
       setIsSubmitting(false);
     }
   };

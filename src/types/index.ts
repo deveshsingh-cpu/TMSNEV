@@ -997,6 +997,7 @@ export interface ExpenseRecord {
   approvedDate?: string;
   approvedAt?: string;
   rejectionReason?: string;
+  clientRequestId?: string;
 }
 
 export interface FuelBillExtractionResult {

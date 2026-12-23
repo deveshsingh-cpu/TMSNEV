@@ -207,7 +207,11 @@ async function fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Resp
     const skipHeavyBootstrapEnvelope =
       urlStr.includes('/api/attendance/') ||
       urlStr.includes('/api/trips/') ||
-      urlStr.includes('/api/absentee-calls');
+      urlStr.includes('/api/absentee-calls') ||
+      urlStr.includes('/api/expenses') ||
+      urlStr.includes('/api/incomes') ||
+      urlStr.includes('/api/odometer') ||
+      urlStr.includes('/api/vouchers');
     if (!skipHeavyBootstrapEnvelope) {
       headers.set('X-ERP-Include-Bootstrap', '1');
     }
@@ -217,8 +221,9 @@ async function fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Resp
   try {
     res = await nativeFetch(input, nextInit);
   } catch (err) {
-    // On slow mobile networks or strict proxy limits, retry mutation once with a tiny 200-byte response (no bootstrap envelope)
-    if (method !== 'GET') {
+    // Only retry idempotent PUT/DELETE on transient network drop — NEVER blindly retry POST creation mutations
+    // because the server may have already persisted the first request, causing duplicate expenses/vouchers.
+    if (method === 'PUT' || method === 'DELETE') {
       const liteHeaders = new Headers(init?.headers || {});
       if (activeRole) {
         liteHeaders.set('X-ERP-User-Role', activeRole);
@@ -294,6 +299,32 @@ export const api = {
         return { ...cached, __fromCache: true };
       }
       throw firstErr;
+    }
+  },
+
+  // Fast Live Finance Snapshot (Expenses, Day Book, Vouchers, Incomes, Balances, Log Book in ~1-2s)
+  getFinanceLive: async (): Promise<{
+    expenses: ExpenseRecord[];
+    expenseHeads: ExpenseHead[];
+    incomeHeads: IncomeHead[];
+    incomes: IncomeRecord[];
+    receipts: FeeReceipt[];
+    vouchers: JournalVoucher[];
+    accounts: AccountHead[];
+    odometerLogs: OdometerLog[];
+    vehicles: Vehicle[];
+    syncedAt: string;
+  }> => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 18000);
+    try {
+      const res = await fetch(`/api/finance-live?fresh=1&_t=${Date.now()}`, {
+        cache: 'no-store',
+        signal: controller.signal,
+      });
+      return await parseApiJson(res, 'Failed to refresh live expenses and day book');
+    } finally {
+      clearTimeout(timer);
     }
   },
 
@@ -854,10 +885,16 @@ export const api = {
     return parseApiJson(res, 'Failed to fetch expenses');
   },
   addExpense: async (data: Omit<ExpenseRecord, 'id' | 'expenseNo'>): Promise<ExpenseRecord> => {
+    const payload = {
+      ...data,
+      clientRequestId:
+        data.clientRequestId ||
+        `exp-req-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    };
     const res = await fetch('/api/expenses', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(data),
+      body: JSON.stringify(payload),
     });
     return parseApiJson(res, 'Failed to add expense');
   },

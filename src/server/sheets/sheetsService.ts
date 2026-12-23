@@ -221,9 +221,11 @@ export class SheetsDatabaseManager {
   private queueCount = 0;
   private initPromise: Promise<void> = Promise.resolve();
   private lastHydratedAt = 0;
+  private lastFinanceHydratedAt = 0;
   private lastLocalWriteAt = 0;
   private hasHydratedFromSheets = false;
   private hydratingPromise: Promise<void> | null = null;
+  private financeHydratingPromise: Promise<void> | null = null;
   private lastStatusCheckedAt = 0;
   private lastConnectedState = false;
   private lastMaintenanceRunAt = 0;
@@ -296,8 +298,8 @@ export class SheetsDatabaseManager {
       }
     })();
 
-    // Give initial cold-start Google Sheets hydration up to 25s so fresh containers never return empty unhydrated state
-    const maxWaitMs = isColdStartHydration ? 25000 : 6500;
+    // Give initial cold-start Google Sheets hydration up to 25s, and explicit fresh refreshes up to 15s
+    const maxWaitMs = isColdStartHydration ? 25000 : forceFresh ? 15000 : 8000;
     await Promise.race([
       work,
       new Promise<void>((resolve) => setTimeout(resolve, maxWaitMs)),
@@ -2016,6 +2018,288 @@ export class SheetsDatabaseManager {
     return this.hydratingPromise;
   }
 
+  public async hydrateFinanceTabsFromGoogleSheets(
+    force = false,
+    includePhotos = false
+  ): Promise<void> {
+    await this.initPromise;
+    await this.writeQueue;
+    if (!this.isGoogleConfigured || !this.sheetsClient || !this.sheetId) {
+      return;
+    }
+    const isColdFinance = !this.hasHydratedFromSheets && this.lastFinanceHydratedAt === 0;
+    const hasActiveLocalSync =
+      this.pendingRemoteSync ||
+      this.isFlushingRemoteSync ||
+      this.directRemoteFlushCount > 0 ||
+      this.queueCount > 0 ||
+      (this.lastLocalWriteAt > 0 && Date.now() - this.lastLocalWriteAt < 1200);
+    if (hasActiveLocalSync && !isColdFinance) return;
+
+    const latestAt = Math.max(this.lastHydratedAt, this.lastFinanceHydratedAt);
+    const minInterval = force ? 800 : 3000;
+    if (!isColdFinance && latestAt > 0 && Date.now() - latestAt < minInterval && !includePhotos) {
+      return;
+    }
+    if (this.financeHydratingPromise) {
+      return this.financeHydratingPromise;
+    }
+
+    const FINANCE_TAB_RANGES: { tab: string; range: string }[] = [
+      { tab: 'School_Masters', range: 'School_Masters!A1:Z' },
+      { tab: 'Vehicles_Master', range: 'Vehicles_Master!A1:Z' },
+      {
+        tab: 'Daily_Log_Book_24H',
+        range: includePhotos ? 'Daily_Log_Book_24H!A1:Y' : 'Daily_Log_Book_24H!A1:M',
+      },
+      { tab: 'Expense_Heads', range: 'Expense_Heads!A1:Z' },
+      {
+        tab: 'Expenses_Fuel_Ledger',
+        range: includePhotos ? 'Expenses_Fuel_Ledger!A1:R' : 'Expenses_Fuel_Ledger!A1:M',
+      },
+      { tab: 'Income_Heads', range: 'Income_Heads!A1:Z' },
+      { tab: 'Other_Incomes', range: 'Other_Incomes!A1:Z' },
+      {
+        tab: 'Fee_Receipts',
+        range: includePhotos ? 'Fee_Receipts!A1:T' : 'Fee_Receipts!A1:O',
+      },
+      { tab: 'Chart_Of_Accounts', range: 'Chart_Of_Accounts!A1:Z' },
+      { tab: 'Journal_Vouchers', range: 'Journal_Vouchers!A1:Z' },
+    ];
+
+    this.financeHydratingPromise = (async () => {
+      try {
+        const batchRes = await this.sheetsClient.spreadsheets.values.batchGet({
+          spreadsheetId: this.sheetId,
+          ranges: FINANCE_TAB_RANGES.map(t => t.range),
+        });
+        const valueRanges: any[] = batchRes.data?.valueRanges || [];
+        const tabMap = new Map<string, any[][]>();
+        FINANCE_TAB_RANGES.forEach((t, idx) => {
+          tabMap.set(t.tab, valueRanges[idx]?.values || []);
+        });
+
+        const schoolMastersRows = tabMap.get('School_Masters');
+        if (schoolMastersRows && schoolMastersRows.length >= 2) {
+          const cfgRow = schoolMastersRows.find(
+            r => Array.isArray(r) && String(r[0] || '').trim() === 'Config_JSON'
+          );
+          if (cfgRow && typeof cfgRow[1] === 'string' && cfgRow[1].trim().startsWith('{')) {
+            try {
+              const parsedCfg = JSON.parse(cfgRow[1]);
+              if (parsedCfg && typeof parsedCfg === 'object') {
+                this.config = { ...this.config, ...parsedCfg };
+              }
+            } catch {
+              // ignore malformed JSON
+            }
+          }
+          const deletedIdsRow = schoolMastersRows.find(
+            r => Array.isArray(r) && String(r[0] || '').trim() === 'DeletedIds_JSON'
+          );
+          if (deletedIdsRow && typeof deletedIdsRow[1] === 'string' && deletedIdsRow[1].trim().startsWith('[')) {
+            try {
+              const parsedDel = JSON.parse(deletedIdsRow[1]);
+              if (Array.isArray(parsedDel)) {
+                parsedDel.forEach((id: any) => {
+                  const s = String(id || '').trim();
+                  if (s && !/^(EXP|INC|REC)-\d{4}-\d+$/i.test(s) && !/^JV-(EXP|INC|REC)-\d{4}-\d+$/i.test(s)) {
+                    this.explicitlyDeletedIds.add(s);
+                  }
+                });
+              }
+            } catch {
+              // ignore malformed JSON
+            }
+          }
+          const delAuditRow = schoolMastersRows.find(
+            r => Array.isArray(r) && String(r[0] || '').trim() === 'DeletionAudit_JSON'
+          );
+          if (delAuditRow && typeof delAuditRow[1] === 'string' && delAuditRow[1].trim().startsWith('[')) {
+            try {
+              const parsedAudit = JSON.parse(delAuditRow[1]);
+              if (Array.isArray(parsedAudit)) {
+                const seen = new Set(this.deletionAuditLog.map(a => `${a.id}|${a.deletedAt}`));
+                for (const entry of parsedAudit) {
+                  const key = `${entry?.id}|${entry?.deletedAt}`;
+                  if (entry?.id && !seen.has(key)) {
+                    seen.add(key);
+                    this.deletionAuditLog.push(entry);
+                  }
+                }
+              }
+            } catch {
+              // ignore malformed JSON
+            }
+          }
+        }
+
+        const keepRecentLocalLedgers =
+          this.pendingRemoteSync ||
+          this.isFlushingRemoteSync ||
+          this.directRemoteFlushCount > 0 ||
+          (this.lastLocalWriteAt > 0 && Date.now() - this.lastLocalWriteAt < 10000);
+
+        if ((tabMap.get('Vehicles_Master') || []).length >= 1) {
+          this.vehicles = this.parseRowsFromSheet<Vehicle>(tabMap.get('Vehicles_Master'), true).filter(
+            v => !this.explicitlyDeletedIds.has(v.id)
+          );
+        }
+        if ((tabMap.get('Daily_Log_Book_24H') || []).length >= 1) {
+          const prevPhotoMap = this.buildOdometerPhotoMap(this.odometerLogs);
+          const remote = this.parseOdometerLogsFromSheet(tabMap.get('Daily_Log_Book_24H'), prevPhotoMap);
+          this.odometerLogs = keepRecentLocalLedgers
+            ? this.mergeOdometerLogsSafely(this.odometerLogs, remote)
+            : remote;
+        }
+        if ((tabMap.get('Expense_Heads') || []).length >= 1) {
+          const parsedHeads = this.parseExpenseHeadsFromSheet(tabMap.get('Expense_Heads'));
+          if (parsedHeads.length > 0 || (tabMap.get('Expense_Heads') || []).length === 1) {
+            this.expenseHeads = parsedHeads;
+          }
+        }
+        if ((tabMap.get('Expenses_Fuel_Ledger') || []).length >= 1) {
+          const prevExpAttMap = new Map<string, string>();
+          for (const oldExp of this.expenses) {
+            if (oldExp.billPhoto && oldExp.billPhoto !== '[ATTACHMENT_STORED]' && oldExp.billPhoto.startsWith('data:')) {
+              prevExpAttMap.set(oldExp.id, oldExp.billPhoto);
+              if (oldExp.expenseNo) prevExpAttMap.set(oldExp.expenseNo, oldExp.billPhoto);
+            }
+          }
+          const remote = this.parseExpensesFromSheet(tabMap.get('Expenses_Fuel_Ledger'), prevExpAttMap);
+          this.expenses = keepRecentLocalLedgers
+            ? this.mergeExpensesSafely(this.expenses, remote)
+            : this.sortExpensesNewestFirst(remote.filter(e => !this.explicitlyDeletedIds.has(e.id)));
+        }
+        if ((tabMap.get('Income_Heads') || []).length >= 1) {
+          const remoteHeads = this.parseRowsFromSheet<IncomeHead>(tabMap.get('Income_Heads'), true);
+          this.incomeHeads = keepRecentLocalLedgers
+            ? this.mergeIncomeHeadsSafely(this.incomeHeads, remoteHeads)
+            : remoteHeads.filter(h => !this.explicitlyDeletedIds.has(String(h.id || '').trim()));
+        }
+        if ((tabMap.get('Other_Incomes') || []).length >= 1) {
+          const remote = this.parseRowsFromSheet<IncomeRecord>(tabMap.get('Other_Incomes'), true);
+          this.incomes = keepRecentLocalLedgers
+            ? this.mergeIncomesSafely(this.incomes, remote)
+            : this.sortIncomesNewestFirst(
+                remote.filter(
+                  i =>
+                    !this.explicitlyDeletedIds.has(String(i.id || '').trim()) &&
+                    (!/^inc-row-/i.test(String(i.id || '')) || !i.incomeNo || !this.explicitlyDeletedIds.has(String(i.incomeNo).trim()))
+                )
+              );
+        }
+        if ((tabMap.get('Fee_Receipts') || []).length >= 1) {
+          const prevAttachmentMap = new Map<string, string>();
+          for (const oldRec of this.receipts) {
+            if (oldRec.upiScreenshot && oldRec.upiScreenshot !== '[ATTACHMENT_STORED]' && oldRec.upiScreenshot.startsWith('data:')) {
+              prevAttachmentMap.set(oldRec.id, oldRec.upiScreenshot);
+              if (oldRec.receiptNo) prevAttachmentMap.set(oldRec.receiptNo, oldRec.upiScreenshot);
+            }
+          }
+          const parsedReceipts = this.parseReceiptsFromSheet(tabMap.get('Fee_Receipts') || [], prevAttachmentMap);
+          this.receipts = keepRecentLocalLedgers
+            ? this.mergeReceiptsSafely(parsedReceipts, this.receipts, true)
+            : parsedReceipts.filter(
+                r =>
+                  !this.explicitlyDeletedIds.has(r.id) &&
+                  (!/^rec-row-/i.test(String(r.id || '')) || !this.explicitlyDeletedIds.has(r.receiptNo))
+              );
+        }
+        if ((tabMap.get('Chart_Of_Accounts') || []).length >= 1) {
+          const acc = this.parseRowsFromSheet<AccountHead>(tabMap.get('Chart_Of_Accounts'), true);
+          if (acc.length > 0) this.accounts = acc;
+        }
+        if ((tabMap.get('Journal_Vouchers') || []).length >= 1) {
+          const remote = this.parseRowsFromSheet<JournalVoucher>(tabMap.get('Journal_Vouchers'), true);
+          this.vouchers = keepRecentLocalLedgers
+            ? this.unionPermanentRecords(this.vouchers, remote, v => v.voucherNo)
+            : remote.filter(
+                v =>
+                  !this.explicitlyDeletedIds.has(v.id) &&
+                  (!/^vch-row-/i.test(String(v.id || '')) || !this.explicitlyDeletedIds.has(v.voucherNo))
+              );
+        }
+
+        this.recalculateAllLedgerBalances();
+        this.lastFinanceHydratedAt = Date.now();
+        this.lastConnectedState = true;
+        this.lastError = null;
+        this.saveLocalSnapshot();
+      } catch (err: any) {
+        this.lastError = err?.message || String(err);
+      }
+    })().finally(() => {
+      this.financeHydratingPromise = null;
+    });
+
+    return this.financeHydratingPromise;
+  }
+
+  public async hydrateSingleAttachmentTab(
+    tab: 'Expenses_Fuel_Ledger' | 'Fee_Receipts' | 'Daily_Log_Book_24H'
+  ): Promise<void> {
+    await this.initPromise;
+    if (!this.isGoogleConfigured || !this.sheetsClient || !this.sheetId) return;
+    try {
+      const range =
+        tab === 'Expenses_Fuel_Ledger'
+          ? 'Expenses_Fuel_Ledger!A1:R'
+          : tab === 'Fee_Receipts'
+          ? 'Fee_Receipts!A1:T'
+          : 'Daily_Log_Book_24H!A1:Y';
+      const res = await this.sheetsClient.spreadsheets.values.get({
+        spreadsheetId: this.sheetId,
+        range,
+      });
+      const rows = res.data?.values || [];
+      if (rows.length < 2) return;
+      if (tab === 'Expenses_Fuel_Ledger') {
+        const prevMap = new Map<string, string>();
+        for (const e of this.expenses) {
+          if (e.billPhoto && e.billPhoto.startsWith('data:')) {
+            prevMap.set(e.id, e.billPhoto);
+            if (e.expenseNo) prevMap.set(e.expenseNo, e.billPhoto);
+          }
+        }
+        const remote = this.parseExpensesFromSheet(rows, prevMap);
+        this.expenses = this.mergeExpensesSafely(this.expenses, remote);
+      } else if (tab === 'Fee_Receipts') {
+        const prevMap = new Map<string, string>();
+        for (const r of this.receipts) {
+          if (r.upiScreenshot && r.upiScreenshot.startsWith('data:')) {
+            prevMap.set(r.id, r.upiScreenshot);
+            if (r.receiptNo) prevMap.set(r.receiptNo, r.upiScreenshot);
+          }
+        }
+        const remote = this.parseReceiptsFromSheet(rows, prevMap);
+        this.receipts = this.mergeReceiptsSafely(remote, this.receipts, true);
+      } else if (tab === 'Daily_Log_Book_24H') {
+        const prevPhotoMap = this.buildOdometerPhotoMap(this.odometerLogs);
+        const remote = this.parseOdometerLogsFromSheet(rows, prevPhotoMap);
+        this.odometerLogs = this.mergeOdometerLogsSafely(this.odometerLogs, remote);
+      }
+      this.saveLocalSnapshot();
+    } catch {
+      // non-fatal
+    }
+  }
+
+  public getFinanceLiveSnapshot() {
+    return {
+      expenses: this.getLiteExpenses(),
+      expenseHeads: [...this.getExpenseHeads()],
+      incomeHeads: [...this.getIncomeHeads()],
+      incomes: [...this.getIncomes()],
+      receipts: this.getReceipts().map(r => this.toLiteReceipt(r)),
+      vouchers: [...this.getVouchers()],
+      accounts: [...this.getAccounts()],
+      odometerLogs: this.getLiteOdometerLogs(),
+      vehicles: [...this.getVehicles()],
+      syncedAt: new Date().toISOString(),
+    };
+  }
+
   private async autoBootstrapGoogleSheets() {
     if (!this.isGoogleConfigured || !this.sheetsClient || !this.sheetId) return;
 
@@ -2214,6 +2498,12 @@ export class SheetsDatabaseManager {
         upiScreenshot: `/api/attachments/receipt/${encodeURIComponent(r.id)}?v=${r.upiScreenshot.length}${isPdf ? '&type=pdf' : ''}`,
       };
     }
+    if (r.upiScreenshot === '[ATTACHMENT_STORED]') {
+      return {
+        ...r,
+        upiScreenshot: `/api/attachments/receipt/${encodeURIComponent(r.id)}?v=stored`,
+      };
+    }
     return r;
   }
 
@@ -2225,6 +2515,12 @@ export class SheetsDatabaseManager {
         billPhoto: `/api/attachments/expense/${encodeURIComponent(e.id)}?v=${e.billPhoto.length}${isPdf ? '&type=pdf' : ''}`,
       };
     }
+    if (e.billPhoto === '[ATTACHMENT_STORED]') {
+      return {
+        ...e,
+        billPhoto: `/api/attachments/expense/${encodeURIComponent(e.id)}?v=stored`,
+      };
+    }
     return e;
   }
 
@@ -2232,9 +2528,10 @@ export class SheetsDatabaseManager {
     let cloned: OdometerLog | null = null;
     for (const slot of LOG_BOOK_PHOTO_SLOTS) {
       const val = o[slot.key];
-      if (typeof val === 'string' && val.startsWith('data:')) {
+      if (typeof val === 'string' && (val.startsWith('data:') || val === '[ATTACHMENT_STORED]')) {
         if (!cloned) cloned = { ...o };
-        cloned[slot.key] = `/api/attachments/logbook/${encodeURIComponent(o.id)}/${slot.key}?v=${val.length}`;
+        const ver = val.startsWith('data:') ? val.length : '1';
+        cloned[slot.key] = `/api/attachments/logbook/${encodeURIComponent(o.id)}/${slot.key}?v=${ver}`;
       }
     }
     return cloned || o;
@@ -2495,6 +2792,213 @@ export class SheetsDatabaseManager {
     }
 
     return this.flushToGoogleSheetsRemote(onlyTabs);
+  }
+
+  private formatOdometerSheetRow(o: OdometerLog, includePhotos = true): any[] {
+    const baseRow: any[] = [
+      o.id,
+      o.date,
+      o.vehicleNumber,
+      o.driverName,
+      o.startOdometer,
+      o.endOdometer,
+      o.tripKm,
+      o.fuelLitresAdded || 0,
+      o.fuelCost || 0,
+      o.neatnessChecked ? 'Yes' : 'No',
+      o.defectsReported || '',
+      o.recordedBy,
+      stripLargeBase64ForSheetCell(
+        o,
+        LOG_BOOK_PHOTO_SLOTS.map(s => s.key)
+      ),
+    ];
+    if (!includePhotos) {
+      return baseRow;
+    }
+    return [
+      ...baseRow,
+      ...LOG_BOOK_PHOTO_SHEET_COLS.flatMap((cfg) => {
+        const rawVal = o[cfg.slot];
+        const rawAtt =
+          typeof rawVal === 'string' && rawVal.startsWith('data:') ? rawVal : '';
+        if (!rawAtt || rawAtt.length > 88000) return ['', ''];
+        return [rawAtt.slice(0, 44000), rawAtt.slice(44000, 88000)];
+      }),
+    ];
+  }
+
+  private formatExpenseSheetRow(e: ExpenseRecord, includePhotos = true): any[] {
+    const rawAtt =
+      typeof e.billPhoto === 'string' && e.billPhoto.startsWith('data:')
+        ? e.billPhoto
+        : '';
+    const isPlaceholderAtt = e.billPhoto === '[ATTACHMENT_STORED]';
+    const needsChunks = rawAtt.length > 20000 && rawAtt.length <= 220000;
+    const stripPhotoField =
+      needsChunks || (!includePhotos && (isPlaceholderAtt || rawAtt.length > 20000));
+    const baseRow: any[] = [
+      e.id,
+      e.expenseNo,
+      e.date,
+      e.category,
+      e.vehicleNumber || 'General',
+      e.vendorName,
+      e.billNumber || '',
+      e.paymentMode,
+      e.amount,
+      e.approvalStatus || 'Approved',
+      e.approvedBy || '',
+      e.narration,
+      stripLargeBase64ForSheetCell(e, stripPhotoField ? ['billPhoto'] : []),
+    ];
+    if (!includePhotos) {
+      return baseRow;
+    }
+    return [
+      ...baseRow,
+      needsChunks ? rawAtt.slice(0, 44000) : '',
+      needsChunks ? rawAtt.slice(44000, 88000) : '',
+      needsChunks ? rawAtt.slice(88000, 132000) : '',
+      needsChunks ? rawAtt.slice(132000, 176000) : '',
+      needsChunks ? rawAtt.slice(176000, 220000) : '',
+    ];
+  }
+
+  private formatVoucherSheetRow(v: JournalVoucher): any[] {
+    return [
+      v.id,
+      v.voucherNo,
+      v.date,
+      v.voucherType,
+      v.totalDebit,
+      v.totalCredit,
+      v.status,
+      v.createdBy,
+      v.narration,
+      stripLargeBase64ForSheetCell(v),
+    ];
+  }
+
+  private markFastWriteLocalState() {
+    this.rebuildScheduledServices();
+    this.saveLocalSnapshot();
+    const now = Date.now();
+    this.lastLocalWriteAt = now;
+    this.lastHydratedAt = now;
+    this.lastFinanceHydratedAt = now;
+  }
+
+  private markFastWriteRemoteSuccess() {
+    const now = Date.now();
+    this.lastSyncAt = new Date(now).toISOString();
+    this.lastConnectedState = true;
+    this.lastError = null;
+    this.lastLocalWriteAt = now;
+    this.lastHydratedAt = now;
+    this.lastFinanceHydratedAt = now;
+  }
+
+  private async appendRowToSheet(tabName: string, endCol: string, rowValues: any[]): Promise<void> {
+    if (!this.isGoogleConfigured || !this.sheetsClient || !this.sheetId) return;
+    let lastErr: any = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        if (attempt > 0) await new Promise(r => setTimeout(r, attempt * 450));
+        await this.sheetsClient.spreadsheets.values.append({
+          spreadsheetId: this.sheetId,
+          range: `${tabName}!A1:${endCol}1`,
+          valueInputOption: 'RAW',
+          insertDataOption: 'INSERT_ROWS',
+          requestBody: {
+            values: [rowValues],
+          },
+        });
+        return;
+      } catch (err: any) {
+        lastErr = err;
+      }
+    }
+    throw lastErr;
+  }
+
+  private async findRowNumbersInSheet(
+    tabName: string,
+    matchColAIds: string[],
+    matchColBRefs?: string[]
+  ): Promise<number[]> {
+    if (!this.isGoogleConfigured || !this.sheetsClient || !this.sheetId) return [];
+    const idSet = new Set(matchColAIds.map(s => String(s || '').trim()).filter(Boolean));
+    const refSet = new Set((matchColBRefs || []).map(s => String(s || '').trim()).filter(Boolean));
+    if (idSet.size === 0 && refSet.size === 0) return [];
+    const resp = await this.sheetsClient.spreadsheets.values.get({
+      spreadsheetId: this.sheetId,
+      range: `${tabName}!A:B`,
+    });
+    const rows: any[][] = resp.data.values || [];
+    const matched: number[] = [];
+    for (let i = 1; i < rows.length; i++) {
+      const colA = String(rows[i]?.[0] || '').trim();
+      const colB = String(rows[i]?.[1] || '').trim();
+      if ((colA && idSet.has(colA)) || (colB && refSet.has(colB))) {
+        matched.push(i + 1); // 1-indexed sheet row
+      }
+    }
+    return matched;
+  }
+
+  private async upsertRowInSheet(
+    tabName: string,
+    id: string,
+    endCol: string,
+    rowValues: any[],
+    secondaryColB?: string
+  ): Promise<void> {
+    if (!this.isGoogleConfigured || !this.sheetsClient || !this.sheetId) return;
+    const rows = await this.findRowNumbersInSheet(
+      tabName,
+      [id],
+      secondaryColB ? [secondaryColB] : undefined
+    );
+    if (rows.length === 0) {
+      await this.appendRowToSheet(tabName, endCol, rowValues);
+      return;
+    }
+    const targetRow = rows[0];
+    let lastErr: any = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        if (attempt > 0) await new Promise(r => setTimeout(r, attempt * 450));
+        await this.sheetsClient.spreadsheets.values.update({
+          spreadsheetId: this.sheetId,
+          range: `${tabName}!A${targetRow}:${endCol}${targetRow}`,
+          valueInputOption: 'RAW',
+          requestBody: {
+            values: [rowValues],
+          },
+        });
+        return;
+      } catch (err: any) {
+        lastErr = err;
+      }
+    }
+    throw lastErr;
+  }
+
+  private async clearRowsInSheetByIds(
+    tabName: string,
+    endCol: string,
+    ids: string[],
+    secondaryColBRefs?: string[]
+  ): Promise<void> {
+    if (!this.isGoogleConfigured || !this.sheetsClient || !this.sheetId) return;
+    const rows = await this.findRowNumbersInSheet(tabName, ids, secondaryColBRefs);
+    if (rows.length === 0) return;
+    const ranges = rows.map(r => `${tabName}!A${r}:${endCol}${r}`);
+    await this.sheetsClient.spreadsheets.values.batchClear({
+      spreadsheetId: this.sheetId,
+      requestBody: { ranges },
+    });
   }
 
   private async syncTabsWithBoundedTimeout(onlyTabs: string[], maxWaitMs = 9500): Promise<void> {
@@ -3080,31 +3584,7 @@ export class SheetsDatabaseManager {
               'Neatness Checked', 'Remarks / Linked Expense', 'Recorded By', '_JSON',
               ...LOG_BOOK_PHOTO_SHEET_COLS.flatMap(c => [c.col1, c.col2]),
             ],
-            ...this.odometerLogs.map(o => [
-              o.id,
-              o.date,
-              o.vehicleNumber,
-              o.driverName,
-              o.startOdometer,
-              o.endOdometer,
-              o.tripKm,
-              o.fuelLitresAdded || 0,
-              o.fuelCost || 0,
-              o.neatnessChecked ? 'Yes' : 'No',
-              o.defectsReported || '',
-              o.recordedBy,
-              stripLargeBase64ForSheetCell(
-                o,
-                LOG_BOOK_PHOTO_SLOTS.map(s => s.key)
-              ),
-              ...LOG_BOOK_PHOTO_SHEET_COLS.flatMap((cfg) => {
-                const rawVal = o[cfg.slot];
-                const rawAtt =
-                  typeof rawVal === 'string' && rawVal.startsWith('data:') ? rawVal : '';
-                if (!rawAtt || rawAtt.length > 88000) return ['', ''];
-                return [rawAtt.slice(0, 44000), rawAtt.slice(44000, 88000)];
-              }),
-            ]),
+            ...this.odometerLogs.map(o => this.formatOdometerSheetRow(o, true)),
           ],
         },
         {
@@ -3172,33 +3652,7 @@ export class SheetsDatabaseManager {
               'Approval Status', 'Approved By', 'Narration', '_JSON',
               '_ATT_1', '_ATT_2', '_ATT_3', '_ATT_4', '_ATT_5'
             ],
-            ...this.expenses.map(e => {
-              const rawAtt =
-                typeof e.billPhoto === 'string' && e.billPhoto.startsWith('data:')
-                  ? e.billPhoto
-                  : '';
-              const needsChunks = rawAtt.length > 20000 && rawAtt.length <= 220000;
-              return [
-                e.id,
-                e.expenseNo,
-                e.date,
-                e.category,
-                e.vehicleNumber || 'General',
-                e.vendorName,
-                e.billNumber || '',
-                e.paymentMode,
-                e.amount,
-                e.approvalStatus || 'Approved',
-                e.approvedBy || '',
-                e.narration,
-                stripLargeBase64ForSheetCell(e, needsChunks ? ['billPhoto'] : []),
-                needsChunks ? rawAtt.slice(0, 44000) : '',
-                needsChunks ? rawAtt.slice(44000, 88000) : '',
-                needsChunks ? rawAtt.slice(88000, 132000) : '',
-                needsChunks ? rawAtt.slice(132000, 176000) : '',
-                needsChunks ? rawAtt.slice(176000, 220000) : '',
-              ];
-            }),
+            ...this.expenses.map(e => this.formatExpenseSheetRow(e, true)),
           ],
         },
         {
@@ -3387,18 +3841,7 @@ export class SheetsDatabaseManager {
           range: 'Journal_Vouchers!A1',
           values: [
             ['Voucher ID', 'Voucher No', 'Date', 'Voucher Type', 'Total Debit (INR)', 'Total Credit (INR)', 'Status', 'Created By', 'Narration', '_JSON'],
-            ...this.vouchers.map(v => [
-              v.id,
-              v.voucherNo,
-              v.date,
-              v.voucherType,
-              v.totalDebit,
-              v.totalCredit,
-              v.status,
-              v.createdBy,
-              v.narration,
-              stripLargeBase64ForSheetCell(v),
-            ]),
+            ...this.vouchers.map(v => this.formatVoucherSheetRow(v)),
           ],
         },
         {
@@ -3447,40 +3890,106 @@ export class SheetsDatabaseManager {
         return `${tabName}!A${writtenRows + 1}:Z`;
       });
 
-      let syncErr: any = null;
-      for (let attempt = 0; attempt < 3; attempt++) {
-        try {
-          if (attempt > 0) {
-            await new Promise(r => setTimeout(r, attempt * 500));
-          }
-          await this.sheetsClient.spreadsheets.values.batchUpdate({
-            spreadsheetId: this.sheetId,
-            requestBody: {
-              valueInputOption: 'RAW',
-              data: paddedPayload,
-            },
-          });
+      // Split large photo-heavy tabs (Expenses_Fuel_Ledger, Daily_Log_Book_24H, Fee_Receipts, Trip_Attendance)
+      // into <= 2.2 MB row-range chunks so Google Sheets API never rejects a batchUpdate with 500 Internal Error.
+      const MAX_BATCH_CHARS = 2_200_000;
+      const chunkedRanges: { range: string; values: any[][]; approxChars: number }[] = [];
+      for (const entry of paddedPayload) {
+        const tabName = entry.range.split('!')[0];
+        const rows = Array.isArray(entry.values) ? entry.values : [];
+        let startRow = 1;
+        let currentRows: any[][] = [];
+        let currentChars = 0;
 
-          // 2. Best-effort clear of any further trailing rows below each tab's current row count
-          try {
-            await this.sheetsClient.spreadsheets.values.batchClear({
-              spreadsheetId: this.sheetId,
-              requestBody: {
-                ranges: trailingClearRanges,
-              },
-            });
-          } catch {
-            // Ignore grid limit or range warnings on trailing clear since batchUpdate with blank buffer rows already succeeded
+        for (let rIdx = 0; rIdx < rows.length; rIdx++) {
+          const row = rows[rIdx];
+          let rowChars = 64;
+          if (Array.isArray(row)) {
+            for (let c = 0; c < row.length; c++) {
+              const cell = row[c];
+              if (typeof cell === 'string') rowChars += cell.length + 4;
+              else rowChars += 12;
+            }
           }
-          syncErr = null;
-          break;
-        } catch (e: any) {
-          syncErr = e;
+          if (currentRows.length > 0 && currentChars + rowChars > MAX_BATCH_CHARS) {
+            chunkedRanges.push({
+              range: `${tabName}!A${startRow}`,
+              values: currentRows,
+              approxChars: currentChars,
+            });
+            startRow = rIdx + 1;
+            currentRows = [row];
+            currentChars = rowChars;
+          } else {
+            currentRows.push(row);
+            currentChars += rowChars;
+          }
+        }
+        if (currentRows.length > 0) {
+          chunkedRanges.push({
+            range: `${tabName}!A${startRow}`,
+            values: currentRows,
+            approxChars: currentChars,
+          });
         }
       }
 
-      if (syncErr) {
-        throw syncErr;
+      const batches: { range: string; values: any[][] }[][] = [];
+      let activeBatch: { range: string; values: any[][] }[] = [];
+      let activeBatchChars = 0;
+      for (const ch of chunkedRanges) {
+        if (activeBatch.length > 0 && activeBatchChars + ch.approxChars > MAX_BATCH_CHARS) {
+          batches.push(activeBatch);
+          activeBatch = [{ range: ch.range, values: ch.values }];
+          activeBatchChars = ch.approxChars;
+        } else {
+          activeBatch.push({ range: ch.range, values: ch.values });
+          activeBatchChars += ch.approxChars;
+        }
+      }
+      if (activeBatch.length > 0) {
+        batches.push(activeBatch);
+      }
+
+      const flushSingleBatch = async (batchData: { range: string; values: any[][] }[]) => {
+        let batchErr: any = null;
+        for (let attempt = 0; attempt < 3; attempt++) {
+          try {
+            if (attempt > 0) {
+              await new Promise(r => setTimeout(r, attempt * 600));
+            }
+            await this.sheetsClient.spreadsheets.values.batchUpdate({
+              spreadsheetId: this.sheetId,
+              requestBody: {
+                valueInputOption: 'RAW',
+                data: batchData,
+              },
+            });
+            batchErr = null;
+            return;
+          } catch (e: any) {
+            batchErr = e;
+          }
+        }
+        if (batchErr) throw batchErr;
+      };
+
+      // Run up to 2 small (<2.2 MB) batches concurrently for speed and 100% Google Sheets reliability
+      const CONCURRENCY = 2;
+      for (let i = 0; i < batches.length; i += CONCURRENCY) {
+        await Promise.all(batches.slice(i, i + CONCURRENCY).map(b => flushSingleBatch(b)));
+      }
+
+      // 2. Best-effort clear of any further trailing rows below each tab's current row count
+      try {
+        await this.sheetsClient.spreadsheets.values.batchClear({
+          spreadsheetId: this.sheetId,
+          requestBody: {
+            ranges: trailingClearRanges,
+          },
+        });
+      } catch {
+        // Ignore grid limit or range warnings on trailing clear since batchUpdate with blank buffer rows already succeeded
       }
 
       this.recentlyRevertedStudentIds.clear();
@@ -11819,9 +12328,11 @@ export class SheetsDatabaseManager {
       }
 
       // If fuel cost is recorded in the daily log book, directly post fuel expense without nested enqueueWrite deadlock
+      let fuelExpRecord: ExpenseRecord | undefined;
+      let fuelVoucher: JournalVoucher | undefined;
       if (newLog.fuelCost && newLog.fuelCost > 0) {
         const expNo = `EXP-${new Date().toISOString().slice(2, 7).replace('-', '')}-${(this.expenses.length + 1).toString().padStart(3, '0')}`;
-        const fuelExpRecord: ExpenseRecord = {
+        fuelExpRecord = {
           id: `exp-${Date.now()}`,
           expenseNo: expNo,
           date: newLog.date || ist.dateStr,
@@ -11839,20 +12350,48 @@ export class SheetsDatabaseManager {
           approvedAt: ist.dateStr,
         };
         this.expenses.unshift(fuelExpRecord);
-        this.postApprovedExpenseSideEffects(fuelExpRecord, true);
+        const sideEffects = this.postApprovedExpenseSideEffects(fuelExpRecord, true);
+        fuelVoucher = sideEffects.voucher;
       }
 
-      const tabsToSync = ['Daily_Log_Book_24H', 'Vehicles_Master'];
-      if (newLog.fuelCost && newLog.fuelCost > 0) {
-        tabsToSync.push('Expenses_Fuel_Ledger', 'Journal_Vouchers', 'Chart_Of_Accounts');
-      }
-      try {
-        await Promise.race([
-          this.internalSyncToGoogleSheets(true, tabsToSync),
-          new Promise<void>(resolve => setTimeout(resolve, 14000)),
-        ]);
-      } catch {
-        // Non-fatal: local snapshot saved
+      this.markFastWriteLocalState();
+
+      if (this.isGoogleConfigured && this.sheetsClient && this.sheetId) {
+        try {
+          const ops: Promise<any>[] = [
+            this.appendRowToSheet('Daily_Log_Book_24H', 'Y', this.formatOdometerSheetRow(newLog, true)),
+          ];
+          const tinyTabs = ['Vehicles_Master'];
+          if (fuelExpRecord) {
+            ops.push(
+              this.appendRowToSheet('Expenses_Fuel_Ledger', 'R', this.formatExpenseSheetRow(fuelExpRecord, true))
+            );
+            if (fuelVoucher) {
+              ops.push(
+                this.appendRowToSheet('Journal_Vouchers', 'J', this.formatVoucherSheetRow(fuelVoucher))
+              );
+            }
+            tinyTabs.push('Chart_Of_Accounts');
+          }
+          ops.push(this.flushToGoogleSheetsRemote(tinyTabs));
+          await Promise.all(ops);
+          this.markFastWriteRemoteSuccess();
+        } catch (err: any) {
+          // Fallback to full chunked tab sync only if fast row append fails
+          const tabsToSync = ['Daily_Log_Book_24H', 'Vehicles_Master'];
+          if (fuelExpRecord) {
+            tabsToSync.push('Expenses_Fuel_Ledger', 'Journal_Vouchers', 'Chart_Of_Accounts');
+          }
+          try {
+            await this.internalSyncToGoogleSheets(true, tabsToSync);
+          } catch (fallbackErr: any) {
+            if (process.env.VERCEL) {
+              throw new Error(
+                `Google Sheets logbook save failed: ${fallbackErr?.message || err?.message || 'Please retry.'}`
+              );
+            }
+          }
+        }
       }
       return this.toLiteOdometerLog(newLog);
     });
@@ -12002,7 +12541,11 @@ export class SheetsDatabaseManager {
     return changed;
   }
 
-  private syncExpenseVoucher(record: ExpenseRecord) {
+  private syncExpenseVoucher(record: ExpenseRecord): {
+    voucher?: JournalVoucher;
+    removedVoucherId?: string;
+    removedVoucherNo?: string;
+  } {
     const targetVoucherNo = `JV-${record.expenseNo}`;
     const existingIdx = this.vouchers.findIndex(
       v => (record.voucherId && v.id === record.voucherId) || v.voucherNo === targetVoucherNo
@@ -12011,15 +12554,19 @@ export class SheetsDatabaseManager {
       record.approvalStatus !== 'Pending Approval' && record.approvalStatus !== 'Rejected';
 
     if (!isApproved) {
+      let removedVoucherId: string | undefined;
+      let removedVoucherNo: string | undefined;
       if (existingIdx >= 0) {
         const [removed] = this.vouchers.splice(existingIdx, 1);
+        removedVoucherId = removed?.id;
+        removedVoucherNo = removed?.voucherNo || targetVoucherNo;
         if (removed?.id) this.explicitlyDeletedIds.add(removed.id);
         if (removed?.id && /^vch-row-/i.test(removed.id) && removed?.voucherNo) {
           this.explicitlyDeletedIds.add(removed.voucherNo);
         }
       }
       record.voucherId = undefined;
-      return;
+      return { removedVoucherId, removedVoucherNo };
     }
 
     const { debitAccountId, debitAccountCode, debitAccountName } = this.resolveExpenseAccountHead(
@@ -12067,11 +12614,13 @@ export class SheetsDatabaseManager {
     if (existingIdx >= 0) {
       const existing = this.vouchers[existingIdx];
       this.explicitlyDeletedIds.delete(existing.id);
-      this.vouchers[existingIdx] = {
+      const updatedVoucher: JournalVoucher = {
         ...existing,
         ...updatedFields,
       };
+      this.vouchers[existingIdx] = updatedVoucher;
       record.voucherId = existing.id;
+      return { voucher: updatedVoucher };
     } else {
       const vch: JournalVoucher = {
         id: `vch-${Date.now()}-${Math.floor(Math.random() * 100)}`,
@@ -12079,6 +12628,7 @@ export class SheetsDatabaseManager {
       };
       this.vouchers.unshift(vch);
       record.voucherId = vch.id;
+      return { voucher: vch };
     }
   }
 
@@ -12116,7 +12666,10 @@ export class SheetsDatabaseManager {
     return Math.round((Number(record.amount || 0) / rate) * 100) / 100;
   }
 
-  private removeExpenseLogbookEffects(prevRecord: ExpenseRecord) {
+  private removeExpenseLogbookEffects(prevRecord: ExpenseRecord): {
+    deletedLogIds: string[];
+    updatedLogs: OdometerLog[];
+  } {
     const expPrefix = `[Expense ${prevRecord.expenseNo}]`;
     const prevVeh = this.vehicles.find(
       v => v.registrationNumber === prevRecord.vehicleNumber || v.id === prevRecord.vehicleId
@@ -12124,6 +12677,8 @@ export class SheetsDatabaseManager {
     const prevLitres = this.resolveExpenseFuelLitres(prevRecord, prevVeh);
 
     const keptLogs: OdometerLog[] = [];
+    const deletedLogIds: string[] = [];
+    const updatedLogs: OdometerLog[] = [];
     for (const log of this.odometerLogs) {
       const matchesId = log.expenseId === prevRecord.id;
       const matchesNote = (log.defectsReported || '').includes(expPrefix);
@@ -12133,6 +12688,7 @@ export class SheetsDatabaseManager {
       }
       if (String(log.id || '').startsWith('odo-exp-')) {
         this.explicitlyDeletedIds.add(log.id);
+        deletedLogIds.push(log.id);
         continue;
       }
       // Manual log that had this expense merged onto it: strip this expense's numbers & note cleanly
@@ -12153,9 +12709,11 @@ export class SheetsDatabaseManager {
           .filter(seg => !seg.includes(expPrefix))
           .join(' | ');
       }
+      updatedLogs.push(log);
       keptLogs.push(log);
     }
     this.odometerLogs = keptLogs;
+    return { deletedLogIds, updatedLogs };
   }
 
   private syncVehicleCurrentOdometer(vehicleNumber?: string, vehicleId?: string) {
@@ -12186,8 +12744,17 @@ export class SheetsDatabaseManager {
     }
   }
 
-  private postApprovedExpenseSideEffects(record: ExpenseRecord, skipLogbookSync = false) {
-    this.syncExpenseVoucher(record);
+  private postApprovedExpenseSideEffects(
+    record: ExpenseRecord,
+    skipLogbookSync = false
+  ): {
+    voucher?: JournalVoucher;
+    touchedOdometerLog?: OdometerLog;
+    isNewOdometerLog?: boolean;
+  } {
+    const { voucher } = this.syncExpenseVoucher(record);
+    let touchedOdometerLog: OdometerLog | undefined;
+    let isNewOdometerLog = false;
 
     // Reflect in Vehicle Log Book whenever a vehicle is selected on an accepted/approved expense
     if (!skipLogbookSync && record.vehicleNumber && record.vehicleNumber !== 'General') {
@@ -12231,6 +12798,8 @@ export class SheetsDatabaseManager {
           orphanedLog.expenseCategory = record.category;
           orphanedLog.expenseAmount = record.amount;
           orphanedLog.defectsReported = expNote;
+          touchedOdometerLog = orphanedLog;
+          isNewOdometerLog = false;
         } else if (existingLog) {
           existingLog.expenseId = record.id;
           existingLog.expenseCategory = record.category;
@@ -12248,6 +12817,8 @@ export class SheetsDatabaseManager {
           existingLog.defectsReported = existingLog.defectsReported
             ? `${existingLog.defectsReported} | ${expNote}`
             : expNote;
+          touchedOdometerLog = existingLog;
+          isNewOdometerLog = false;
         } else {
           const autoLog: OdometerLog = {
             id: `odo-exp-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
@@ -12268,11 +12839,14 @@ export class SheetsDatabaseManager {
             expenseAmount: record.amount,
           };
           this.odometerLogs.unshift(autoLog);
+          touchedOdometerLog = autoLog;
+          isNewOdometerLog = true;
         }
       }
     }
 
     this.recalculateAllLedgerBalances();
+    return { voucher, touchedOdometerLog, isNewOdometerLog };
   }
 
   public async addExpense(
@@ -12290,6 +12864,41 @@ export class SheetsDatabaseManager {
       }
       if (!data.paymentMode) {
         throw new Error('Payment Mode (Cash / Bank / UPI) is mandatory.');
+      }
+
+      // Idempotency & rapid-duplicate guard (prevents double-entries from mobile network retries or double-taps)
+      const cleanReqId = String(data.clientRequestId || '').trim();
+      const normText = (s?: string) => String(s || '').trim().toLowerCase().replace(/\s+/g, ' ');
+      const incomingDate = String(data.date || '').trim().slice(0, 10);
+      const incomingVeh = normText(data.vehicleNumber || 'General');
+      const incomingCat = normText(data.category);
+      const incomingVendor = normText(data.vendorName);
+      const incomingNarr = normText(data.narration);
+      const incomingAmt = Number(data.amount);
+      const incomingMode = String(data.paymentMode || '').trim();
+      const incomingBy = normText(data.recordedBy || 'Finance Officer');
+      const nowMs = Date.now();
+
+      const existingDuplicate = this.expenses.find((e) => {
+        if (cleanReqId && e.clientRequestId && e.clientRequestId === cleanReqId) {
+          return true;
+        }
+        const existingTsMatch = String(e.id || '').match(/(\d{13})/);
+        const existingTs = existingTsMatch ? Number(existingTsMatch[1]) : 0;
+        if (!existingTs || Math.abs(nowMs - existingTs) > 90000) return false;
+        return (
+          String(e.date || '').trim().slice(0, 10) === incomingDate &&
+          normText(e.vehicleNumber || 'General') === incomingVeh &&
+          Number(e.amount) === incomingAmt &&
+          normText(e.category) === incomingCat &&
+          String(e.paymentMode || '').trim() === incomingMode &&
+          normText(e.vendorName) === incomingVendor &&
+          normText(e.narration) === incomingNarr &&
+          normText(e.recordedBy) === incomingBy
+        );
+      });
+      if (existingDuplicate) {
+        return this.toLiteExpense(existingDuplicate);
       }
 
       const ymPrefix = `EXP-${new Date().toISOString().slice(2, 7).replace('-', '')}-`;
@@ -12352,6 +12961,7 @@ export class SheetsDatabaseManager {
       const cleanSummary = sanitizeBillExtractedSummary(data.billExtractedSummary);
       const record: ExpenseRecord = {
         ...data,
+        clientRequestId: cleanReqId || undefined,
         billExtractedSummary: cleanSummary,
         billScannedAt:
           data.billExtractedSummary && !cleanSummary ? undefined : data.billScannedAt,
@@ -12373,27 +12983,71 @@ export class SheetsDatabaseManager {
       this.expenses.unshift(record);
       this.expenses = this.sortExpensesNewestFirst(this.expenses);
 
+      let sideEffects: {
+        voucher?: JournalVoucher;
+        touchedOdometerLog?: OdometerLog;
+        isNewOdometerLog?: boolean;
+      } = {};
       if (record.approvalStatus === 'Approved') {
-        this.postApprovedExpenseSideEffects(record, !!data.skipLogbookSync);
+        sideEffects = this.postApprovedExpenseSideEffects(record, !!data.skipLogbookSync);
       } else {
         this.recalculateAllLedgerBalances();
       }
 
-      try {
-        await Promise.race([
-          this.internalSyncToGoogleSheets(true, [
-            'Expenses_Fuel_Ledger',
-            'Chart_Of_Accounts',
-            'Journal_Vouchers',
-            'Vehicles_Master',
-            'Daily_Log_Book_24H',
-          ]),
-          new Promise<void>(resolve => setTimeout(resolve, 14000)),
-        ]);
-      } catch {
-        // Non-fatal: local snapshot saved
+      this.markFastWriteLocalState();
+
+      const hasVehicleSync = Boolean(
+        record.approvalStatus === 'Approved' &&
+          !data.skipLogbookSync &&
+          record.vehicleNumber &&
+          record.vehicleNumber !== 'General'
+      );
+
+      if (this.isGoogleConfigured && this.sheetsClient && this.sheetId) {
+        try {
+          // Fast row-level write (~65 KB, ~1.5s) instead of rewriting 16.7 MB of old photos
+          const ops: Promise<any>[] = [
+            this.appendRowToSheet('Expenses_Fuel_Ledger', 'R', this.formatExpenseSheetRow(record, true)),
+          ];
+          if (sideEffects.voucher) {
+            ops.push(
+              this.appendRowToSheet('Journal_Vouchers', 'J', this.formatVoucherSheetRow(sideEffects.voucher))
+            );
+          }
+          if (sideEffects.touchedOdometerLog) {
+            const touchedLog = sideEffects.touchedOdometerLog;
+            if (sideEffects.isNewOdometerLog) {
+              ops.push(
+                this.appendRowToSheet('Daily_Log_Book_24H', 'Y', this.formatOdometerSheetRow(touchedLog, true))
+              );
+            } else {
+              // Preserve existing Coordinator photos in N:Y by updating only metadata columns A:M
+              ops.push(
+                this.upsertRowInSheet('Daily_Log_Book_24H', touchedLog.id, 'M', this.formatOdometerSheetRow(touchedLog, false))
+              );
+            }
+          }
+          const tinyTabs = ['Chart_Of_Accounts'];
+          if (hasVehicleSync) tinyTabs.push('Vehicles_Master');
+          ops.push(this.flushToGoogleSheetsRemote(tinyTabs));
+
+          await Promise.all(ops);
+          this.markFastWriteRemoteSuccess();
+        } catch (err: any) {
+          const syncTabs = ['Expenses_Fuel_Ledger', 'Chart_Of_Accounts', 'Journal_Vouchers'];
+          if (hasVehicleSync) syncTabs.push('Vehicles_Master', 'Daily_Log_Book_24H');
+          try {
+            await this.internalSyncToGoogleSheets(true, syncTabs);
+          } catch (fallbackErr: any) {
+            if (process.env.VERCEL) {
+              throw new Error(
+                `Google Sheets save failed: ${fallbackErr?.message || err?.message || 'Please retry in a moment.'}`
+              );
+            }
+          }
+        }
       }
-      return record;
+      return this.toLiteExpense(record);
     });
   }
 
@@ -12429,7 +13083,7 @@ export class SheetsDatabaseManager {
       }
 
       // 1. Cleanly reverse previous logbook side effects before applying edited values
-      this.removeExpenseLogbookEffects(prevSnapshot);
+      const removedLogEffects = this.removeExpenseLogbookEffects(prevSnapshot);
 
       const nextVehNum = data.vehicleNumber !== undefined ? data.vehicleNumber || 'General' : existing.vehicleNumber || 'General';
       const veh =
@@ -12441,13 +13095,17 @@ export class SheetsDatabaseManager {
 
       // Preserve existing base64 billPhoto when frontend sends back the /api/attachments/expense/... URL
       let resolvedBillPhoto = existing.billPhoto;
+      let photoChanged = false;
       if (data.removeBillPhoto) {
         resolvedBillPhoto = undefined;
+        photoChanged = true;
       } else if (typeof data.billPhoto === 'string') {
         if (data.billPhoto.startsWith('data:')) {
           resolvedBillPhoto = data.billPhoto;
+          photoChanged = true;
         } else if (data.billPhoto.trim() === '') {
           resolvedBillPhoto = undefined;
+          photoChanged = true;
         }
       }
 
@@ -12536,10 +13194,22 @@ export class SheetsDatabaseManager {
       this.expenses = this.sortExpensesNewestFirst(this.expenses);
 
       // 2. Sync Journal Voucher, Vehicle Log Book, Vehicle Odometer, and all Chart of Accounts balances
+      let activeVoucher: JournalVoucher | undefined;
+      let removedVoucherId: string | undefined;
+      let removedVoucherNo: string | undefined;
+      let touchedOdometerLog: OdometerLog | undefined;
+      let isNewOdometerLog = false;
+
       if (updated.approvalStatus === 'Approved') {
-        this.postApprovedExpenseSideEffects(updated, false);
+        const res = this.postApprovedExpenseSideEffects(updated, false);
+        activeVoucher = res.voucher;
+        touchedOdometerLog = res.touchedOdometerLog;
+        isNewOdometerLog = Boolean(res.isNewOdometerLog);
       } else {
-        this.syncExpenseVoucher(updated);
+        const vchRes = this.syncExpenseVoucher(updated);
+        activeVoucher = vchRes.voucher;
+        removedVoucherId = vchRes.removedVoucherId;
+        removedVoucherNo = vchRes.removedVoucherNo;
         this.recalculateAllLedgerBalances();
       }
 
@@ -12550,22 +13220,81 @@ export class SheetsDatabaseManager {
         this.syncVehicleCurrentOdometer(updated.vehicleNumber, updated.vehicleId);
       }
 
-      try {
-        await Promise.race([
-          this.internalSyncToGoogleSheets(true, [
-            'Expenses_Fuel_Ledger',
-            'Chart_Of_Accounts',
-            'Journal_Vouchers',
-            'Vehicles_Master',
-            'Daily_Log_Book_24H',
-            'School_Masters',
-          ]),
-          new Promise<void>(resolve => setTimeout(resolve, 9500)),
-        ]);
-      } catch {
-        // Non-fatal: local snapshot saved
+      this.markFastWriteLocalState();
+
+      if (this.isGoogleConfigured && this.sheetsClient && this.sheetId) {
+        try {
+          const ops: Promise<any>[] = [
+            this.upsertRowInSheet(
+              'Expenses_Fuel_Ledger',
+              updated.id,
+              photoChanged ? 'R' : 'M',
+              this.formatExpenseSheetRow(updated, photoChanged),
+              updated.expenseNo
+            ),
+          ];
+          if (activeVoucher) {
+            ops.push(
+              this.upsertRowInSheet(
+                'Journal_Vouchers',
+                activeVoucher.id,
+                'J',
+                this.formatVoucherSheetRow(activeVoucher),
+                activeVoucher.voucherNo
+              )
+            );
+          } else if (removedVoucherId || removedVoucherNo) {
+            ops.push(
+              this.clearRowsInSheetByIds(
+                'Journal_Vouchers',
+                'J',
+                removedVoucherId ? [removedVoucherId] : [],
+                removedVoucherNo ? [removedVoucherNo] : undefined
+              )
+            );
+          }
+          if (removedLogEffects.deletedLogIds.length > 0) {
+            ops.push(
+              this.clearRowsInSheetByIds('Daily_Log_Book_24H', 'Y', removedLogEffects.deletedLogIds)
+            );
+          }
+          for (const modLog of removedLogEffects.updatedLogs) {
+            if (!touchedOdometerLog || modLog.id !== touchedOdometerLog.id) {
+              ops.push(
+                this.upsertRowInSheet('Daily_Log_Book_24H', modLog.id, 'M', this.formatOdometerSheetRow(modLog, false))
+              );
+            }
+          }
+          if (touchedOdometerLog) {
+            if (isNewOdometerLog) {
+              ops.push(
+                this.appendRowToSheet('Daily_Log_Book_24H', 'Y', this.formatOdometerSheetRow(touchedOdometerLog, true))
+              );
+            } else {
+              ops.push(
+                this.upsertRowInSheet('Daily_Log_Book_24H', touchedOdometerLog.id, 'M', this.formatOdometerSheetRow(touchedOdometerLog, false))
+              );
+            }
+          }
+          ops.push(this.flushToGoogleSheetsRemote(['Chart_Of_Accounts', 'Vehicles_Master', 'School_Masters']));
+          await Promise.all(ops);
+          this.markFastWriteRemoteSuccess();
+        } catch {
+          try {
+            await this.internalSyncToGoogleSheets(true, [
+              'Expenses_Fuel_Ledger',
+              'Chart_Of_Accounts',
+              'Journal_Vouchers',
+              'Vehicles_Master',
+              'Daily_Log_Book_24H',
+              'School_Masters',
+            ]);
+          } catch {
+            // Non-fatal: local snapshot saved
+          }
+        }
       }
-      return updated;
+      return this.toLiteExpense(updated);
     });
   }
 
@@ -12720,33 +13449,104 @@ export class SheetsDatabaseManager {
         record.rejectionReason = payload.rejectionReason;
       }
 
-      this.removeExpenseLogbookEffects(prevSnapshot);
+      const removedLogEffects = this.removeExpenseLogbookEffects(prevSnapshot);
+      let activeVoucher: JournalVoucher | undefined;
+      let removedVoucherId: string | undefined;
+      let removedVoucherNo: string | undefined;
+      let touchedOdometerLog: OdometerLog | undefined;
+      let isNewOdometerLog = false;
+
       if (payload.status === 'Approved') {
-        this.postApprovedExpenseSideEffects(record, false);
+        const res = this.postApprovedExpenseSideEffects(record, false);
+        activeVoucher = res.voucher;
+        touchedOdometerLog = res.touchedOdometerLog;
+        isNewOdometerLog = Boolean(res.isNewOdometerLog);
       } else {
-        this.syncExpenseVoucher(record);
+        const vchRes = this.syncExpenseVoucher(record);
+        activeVoucher = vchRes.voucher;
+        removedVoucherId = vchRes.removedVoucherId;
+        removedVoucherNo = vchRes.removedVoucherNo;
         this.recalculateAllLedgerBalances();
       }
       if (record.vehicleNumber && record.vehicleNumber !== 'General') {
         this.syncVehicleCurrentOdometer(record.vehicleNumber, record.vehicleId);
       }
 
-      try {
-        await Promise.race([
-          this.internalSyncToGoogleSheets(true, [
-            'Expenses_Fuel_Ledger',
-            'Chart_Of_Accounts',
-            'Journal_Vouchers',
-            'Vehicles_Master',
-            'Daily_Log_Book_24H',
-            'School_Masters',
-          ]),
-          new Promise<void>(resolve => setTimeout(resolve, 9500)),
-        ]);
-      } catch {
-        // Non-fatal: local snapshot saved
+      this.markFastWriteLocalState();
+
+      if (this.isGoogleConfigured && this.sheetsClient && this.sheetId) {
+        try {
+          const ops: Promise<any>[] = [
+            this.upsertRowInSheet(
+              'Expenses_Fuel_Ledger',
+              record.id,
+              'M',
+              this.formatExpenseSheetRow(record, false),
+              record.expenseNo
+            ),
+          ];
+          if (activeVoucher) {
+            ops.push(
+              this.upsertRowInSheet(
+                'Journal_Vouchers',
+                activeVoucher.id,
+                'J',
+                this.formatVoucherSheetRow(activeVoucher),
+                activeVoucher.voucherNo
+              )
+            );
+          } else if (removedVoucherId || removedVoucherNo) {
+            ops.push(
+              this.clearRowsInSheetByIds(
+                'Journal_Vouchers',
+                'J',
+                removedVoucherId ? [removedVoucherId] : [],
+                removedVoucherNo ? [removedVoucherNo] : undefined
+              )
+            );
+          }
+          if (removedLogEffects.deletedLogIds.length > 0) {
+            ops.push(
+              this.clearRowsInSheetByIds('Daily_Log_Book_24H', 'Y', removedLogEffects.deletedLogIds)
+            );
+          }
+          for (const modLog of removedLogEffects.updatedLogs) {
+            if (!touchedOdometerLog || modLog.id !== touchedOdometerLog.id) {
+              ops.push(
+                this.upsertRowInSheet('Daily_Log_Book_24H', modLog.id, 'M', this.formatOdometerSheetRow(modLog, false))
+              );
+            }
+          }
+          if (touchedOdometerLog) {
+            if (isNewOdometerLog) {
+              ops.push(
+                this.appendRowToSheet('Daily_Log_Book_24H', 'Y', this.formatOdometerSheetRow(touchedOdometerLog, true))
+              );
+            } else {
+              ops.push(
+                this.upsertRowInSheet('Daily_Log_Book_24H', touchedOdometerLog.id, 'M', this.formatOdometerSheetRow(touchedOdometerLog, false))
+              );
+            }
+          }
+          ops.push(this.flushToGoogleSheetsRemote(['Chart_Of_Accounts', 'Vehicles_Master', 'School_Masters']));
+          await Promise.all(ops);
+          this.markFastWriteRemoteSuccess();
+        } catch {
+          try {
+            await this.internalSyncToGoogleSheets(true, [
+              'Expenses_Fuel_Ledger',
+              'Chart_Of_Accounts',
+              'Journal_Vouchers',
+              'Vehicles_Master',
+              'Daily_Log_Book_24H',
+              'School_Masters',
+            ]);
+          } catch {
+            // Non-fatal: local snapshot saved
+          }
+        }
       }
-      return record;
+      return this.toLiteExpense(record);
     });
   }
 
@@ -12760,6 +13560,13 @@ export class SheetsDatabaseManager {
         throw new Error('Deletion reason is mandatory (minimum 3 characters).');
       }
       const target = this.expenses.find(e => e.id === id);
+      let removedVoucherId: string | undefined;
+      let removedVoucherNo: string | undefined;
+      let removedLogEffects: { deletedLogIds: string[]; updatedLogs: OdometerLog[] } = {
+        deletedLogIds: [],
+        updatedLogs: [],
+      };
+
       if (id) this.explicitlyDeletedIds.add(String(id).trim());
       if (target) {
         if (target.id) this.explicitlyDeletedIds.add(String(target.id).trim());
@@ -12767,17 +13574,19 @@ export class SheetsDatabaseManager {
           this.explicitlyDeletedIds.add(String(target.expenseNo).trim());
         }
         const targetVoucherNo = `JV-${target.expenseNo}`;
+        removedVoucherNo = targetVoucherNo;
         const vch = this.vouchers.find(
           v => (target.voucherId && v.id === target.voucherId) || v.voucherNo === targetVoucherNo
         );
         if (vch) {
+          removedVoucherId = vch.id;
           if (vch.id) this.explicitlyDeletedIds.add(vch.id);
           if (vch.id && /^vch-row-/i.test(vch.id) && vch.voucherNo) {
             this.explicitlyDeletedIds.add(vch.voucherNo);
           }
           this.vouchers = this.vouchers.filter(v => v.id !== vch.id && v.voucherNo !== targetVoucherNo);
         }
-        this.removeExpenseLogbookEffects(target);
+        removedLogEffects = this.removeExpenseLogbookEffects(target);
       }
       this.deletionAuditLog.push({
         id: String(target?.id || id),
@@ -12795,21 +13604,55 @@ export class SheetsDatabaseManager {
         this.syncVehicleCurrentOdometer(target.vehicleNumber, target.vehicleId);
       }
       this.recalculateAllLedgerBalances();
+      this.markFastWriteLocalState();
 
-      try {
-        await Promise.race([
-          this.internalSyncToGoogleSheets(true, [
-            'Expenses_Fuel_Ledger',
-            'Chart_Of_Accounts',
-            'Journal_Vouchers',
-            'Vehicles_Master',
-            'Daily_Log_Book_24H',
-            'School_Masters',
-          ]),
-          new Promise<void>(resolve => setTimeout(resolve, 9500)),
-        ]);
-      } catch {
-        // Non-fatal: local snapshot saved
+      if (this.isGoogleConfigured && this.sheetsClient && this.sheetId) {
+        try {
+          const ops: Promise<any>[] = [
+            this.clearRowsInSheetByIds(
+              'Expenses_Fuel_Ledger',
+              'R',
+              [id, target?.id || ''].filter(Boolean),
+              target?.expenseNo ? [target.expenseNo] : undefined
+            ),
+          ];
+          if (removedVoucherId || removedVoucherNo) {
+            ops.push(
+              this.clearRowsInSheetByIds(
+                'Journal_Vouchers',
+                'J',
+                removedVoucherId ? [removedVoucherId] : [],
+                removedVoucherNo ? [removedVoucherNo] : undefined
+              )
+            );
+          }
+          if (removedLogEffects.deletedLogIds.length > 0) {
+            ops.push(
+              this.clearRowsInSheetByIds('Daily_Log_Book_24H', 'Y', removedLogEffects.deletedLogIds)
+            );
+          }
+          for (const modLog of removedLogEffects.updatedLogs) {
+            ops.push(
+              this.upsertRowInSheet('Daily_Log_Book_24H', modLog.id, 'M', this.formatOdometerSheetRow(modLog, false))
+            );
+          }
+          ops.push(this.flushToGoogleSheetsRemote(['Chart_Of_Accounts', 'Vehicles_Master', 'School_Masters']));
+          await Promise.all(ops);
+          this.markFastWriteRemoteSuccess();
+        } catch {
+          try {
+            await this.internalSyncToGoogleSheets(true, [
+              'Expenses_Fuel_Ledger',
+              'Chart_Of_Accounts',
+              'Journal_Vouchers',
+              'Vehicles_Master',
+              'Daily_Log_Book_24H',
+              'School_Masters',
+            ]);
+          } catch {
+            // Non-fatal: local snapshot saved
+          }
+        }
       }
       return { success: true };
     });

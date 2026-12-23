@@ -82,24 +82,53 @@ apiRouter.use(async (req: Request, res: Response, next) => {
     return;
   }
 
-  if (req.path !== '/print-page' && req.path !== '/sheets/credentials') {
+  if (
+    req.path !== '/print-page' &&
+    req.path !== '/sheets/credentials' &&
+    !req.path.startsWith('/attachments/')
+  ) {
     const isLightweightAttendanceMutation =
       req.method === 'POST' &&
       (req.path.startsWith('/attendance/') ||
         req.path === '/trips/for-route' ||
         /^\/trips\/[^/]+\/(verify|cancel)$/.test(req.path) ||
         req.path.startsWith('/absentee-calls'));
-    await sheetsDb.ensureInitialized(req.query.fresh === '1', isLightweightAttendanceMutation);
+    const isFinanceOrLogbookRoute =
+      req.path === '/finance-live' ||
+      req.path.startsWith('/expenses') ||
+      req.path.startsWith('/expense-heads') ||
+      req.path.startsWith('/incomes') ||
+      req.path.startsWith('/income-heads') ||
+      req.path.startsWith('/vouchers') ||
+      req.path.startsWith('/accounts') ||
+      req.path.startsWith('/odometer');
+
+    if (isFinanceOrLogbookRoute) {
+      const forceFresh = req.query.fresh === '1' || req.method !== 'GET';
+      await sheetsDb.hydrateFinanceTabsFromGoogleSheets(forceFresh, false);
+    } else {
+      await sheetsDb.ensureInitialized(req.query.fresh === '1', isLightweightAttendanceMutation);
+    }
   }
   next();
 });
 
-apiRouter.get('/attachments/expense/:id', (req: Request, res: Response) => {
-  sendDataUrlAttachment(res, sheetsDb.getExpenseAttachmentRaw(req.params.id));
+apiRouter.get('/attachments/expense/:id', async (req: Request, res: Response) => {
+  let raw = sheetsDb.getExpenseAttachmentRaw(req.params.id);
+  if (!raw || !raw.startsWith('data:')) {
+    await sheetsDb.hydrateSingleAttachmentTab('Expenses_Fuel_Ledger');
+    raw = sheetsDb.getExpenseAttachmentRaw(req.params.id);
+  }
+  sendDataUrlAttachment(res, raw);
 });
 
-apiRouter.get('/attachments/receipt/:id', (req: Request, res: Response) => {
-  sendDataUrlAttachment(res, sheetsDb.getReceiptAttachmentRaw(req.params.id));
+apiRouter.get('/attachments/receipt/:id', async (req: Request, res: Response) => {
+  let raw = sheetsDb.getReceiptAttachmentRaw(req.params.id);
+  if (!raw || !raw.startsWith('data:')) {
+    await sheetsDb.hydrateSingleAttachmentTab('Fee_Receipts');
+    raw = sheetsDb.getReceiptAttachmentRaw(req.params.id);
+  }
+  sendDataUrlAttachment(res, raw);
 });
 
 apiRouter.get('/attachments/warning-letter/:id', (req: Request, res: Response) => {
@@ -121,7 +150,7 @@ apiRouter.get('/attachments/logbook/:id/:slot', async (req: Request, res: Respon
   let raw = sheetsDb.getOdometerPhotoRaw(req.params.id, req.params.slot as any);
   if (!raw) {
     try {
-      await sheetsDb.ensureInitialized(true);
+      await sheetsDb.hydrateSingleAttachmentTab('Daily_Log_Book_24H');
       raw = sheetsDb.getOdometerPhotoRaw(req.params.id, req.params.slot as any);
     } catch {
       // ignore transient refresh failure
@@ -184,6 +213,18 @@ apiRouter.get('/bootstrap', async (req: Request, res: Response) => {
     res.json(
       sheetsDb.getBootstrapSnapshot(isLite ? { recentAttendanceDays: 3 } : undefined)
     );
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Fast Finance & Day Book Live Sync (skips 18,000+ attendance rows so Expenses & Day Book update in ~1-2s)
+apiRouter.get('/finance-live', async (_req: Request, res: Response) => {
+  try {
+    if (!sheetsDb.hasHydrated()) {
+      await sheetsDb.ensureInitialized(true);
+    }
+    res.json(sheetsDb.getFinanceLiveSnapshot());
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }
