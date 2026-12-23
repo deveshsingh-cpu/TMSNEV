@@ -3001,6 +3001,16 @@ export class SheetsDatabaseManager {
     });
   }
 
+  private async updateSchoolMastersAuditRows(): Promise<void> {
+    if (!this.isGoogleConfigured || !this.sheetsClient || !this.sheetId) return;
+    const deletedJson = JSON.stringify(Array.from(this.explicitlyDeletedIds).slice(-600));
+    const auditJson = serializeBoundedJsonArray(this.deletionAuditLog);
+    await Promise.all([
+      this.upsertRowInSheet('School_Masters', 'DeletedIds_JSON', 'B', ['DeletedIds_JSON', deletedJson]),
+      this.upsertRowInSheet('School_Masters', 'DeletionAudit_JSON', 'B', ['DeletionAudit_JSON', auditJson]),
+    ]);
+  }
+
   private async syncTabsWithBoundedTimeout(onlyTabs: string[], maxWaitMs = 9500): Promise<void> {
     try {
       await Promise.race([
@@ -3218,8 +3228,25 @@ export class SheetsDatabaseManager {
 
     this.directRemoteFlushCount++;
     try {
+      const FINANCE_HYDRATED_TABS = new Set([
+        'Vehicles_Master',
+        'Daily_Log_Book_24H',
+        'Expense_Heads',
+        'Expenses_Fuel_Ledger',
+        'Income_Heads',
+        'Other_Incomes',
+        'Fee_Receipts',
+        'Chart_Of_Accounts',
+        'Journal_Vouchers',
+      ]);
+      const coveredByFinanceHydration =
+        this.lastFinanceHydratedAt > 0 &&
+        Array.isArray(onlyTabs) &&
+        onlyTabs.length > 0 &&
+        onlyTabs.every(t => FINANCE_HYDRATED_TABS.has(t));
+
       // Never allow an unhydrated container to overwrite Google Sheets with local/seed data
-      if (!this.hasHydratedFromSheets) {
+      if (!this.hasHydratedFromSheets && !coveredByFinanceHydration) {
         await this.hydrateFromGoogleSheets(true);
       }
 
@@ -13276,7 +13303,7 @@ export class SheetsDatabaseManager {
               );
             }
           }
-          ops.push(this.flushToGoogleSheetsRemote(['Chart_Of_Accounts', 'Vehicles_Master', 'School_Masters']));
+          ops.push(this.flushToGoogleSheetsRemote(['Chart_Of_Accounts', 'Vehicles_Master']));
           await Promise.all(ops);
           this.markFastWriteRemoteSuccess();
         } catch {
@@ -13528,7 +13555,7 @@ export class SheetsDatabaseManager {
               );
             }
           }
-          ops.push(this.flushToGoogleSheetsRemote(['Chart_Of_Accounts', 'Vehicles_Master', 'School_Masters']));
+          ops.push(this.flushToGoogleSheetsRemote(['Chart_Of_Accounts', 'Vehicles_Master']));
           await Promise.all(ops);
           this.markFastWriteRemoteSuccess();
         } catch {
@@ -13636,7 +13663,8 @@ export class SheetsDatabaseManager {
               this.upsertRowInSheet('Daily_Log_Book_24H', modLog.id, 'M', this.formatOdometerSheetRow(modLog, false))
             );
           }
-          ops.push(this.flushToGoogleSheetsRemote(['Chart_Of_Accounts', 'Vehicles_Master', 'School_Masters']));
+          ops.push(this.updateSchoolMastersAuditRows());
+          ops.push(this.flushToGoogleSheetsRemote(['Chart_Of_Accounts', 'Vehicles_Master']));
           await Promise.all(ops);
           this.markFastWriteRemoteSuccess();
         } catch {
