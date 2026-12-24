@@ -69,7 +69,7 @@ interface FeesViewProps {
   onSuspendStudent?: (studentId: string, reason: string) => Promise<any>;
   onPrintReceipt: (receipt: FeeReceipt) => void;
   onPrintWarningLetter: (letter: WarningLetter) => void;
-  onOpenStudentProfile?: (studentId: string, tab?: string) => void;
+  onOpenStudentProfile?: (studentId: string, tab?: string, returnSubTab?: string) => void;
 }
 
 export const FeesView: React.FC<FeesViewProps> = ({
@@ -1898,8 +1898,9 @@ export const FeesView: React.FC<FeesViewProps> = ({
                           type="button"
                           onClick={() =>
                             onOpenStudentProfile &&
-                            onOpenStudentProfile(linkedMember?.id || rec.studentId, 'fees')
+                            onOpenStudentProfile(linkedMember?.id || rec.studentId, 'fees', 'collect')
                           }
+                          title="Open Complete Member Profile"
                           className="font-bold text-slate-900 hover:text-indigo-600 hover:underline text-left cursor-pointer"
                         >
                           {linkedMember?.name || rec.studentName}
@@ -2078,7 +2079,19 @@ export const FeesView: React.FC<FeesViewProps> = ({
                   {scopedInvoices.map((inv) => (
                     <tr key={inv.id} className="hover:bg-slate-50/80 transition-colors">
                       <td className="py-3 px-4 font-mono font-bold text-slate-900">{inv.invoiceNo}</td>
-                      <td className="py-3 px-3 font-semibold text-slate-900">{inv.studentName}</td>
+                      <td className="py-3 px-3">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onOpenStudentProfile &&
+                            onOpenStudentProfile(inv.studentId || inv.admissionNo, 'general', 'invoices')
+                          }
+                          title="Open Complete Member Profile (Fees, Attendance & Details)"
+                          className="font-bold text-slate-900 hover:text-indigo-600 hover:underline text-left cursor-pointer"
+                        >
+                          {inv.studentName}
+                        </button>
+                      </td>
                       <td className="py-3 px-3 font-mono text-slate-600">{inv.admissionNo}</td>
                       <td className="py-3 px-3 text-slate-700 font-medium">{inv.month}</td>
                       <td className="py-3 px-3 text-slate-700">₹{inv.baseFee}</td>
@@ -2789,7 +2802,11 @@ export const FeesView: React.FC<FeesViewProps> = ({
                         <div>
                           <button
                             type="button"
-                            onClick={() => onOpenStudentProfile && onOpenStudentProfile(f.studentId || f.memberId || '', 'followups')}
+                            onClick={() =>
+                              onOpenStudentProfile &&
+                              onOpenStudentProfile(f.studentId || f.memberId || f.admissionNo || '', 'followups', 'recovery')
+                            }
+                            title="Open Complete Member Profile"
                             className="font-bold text-slate-900 hover:text-indigo-600 hover:underline cursor-pointer"
                           >
                             {f.studentName || f.memberName}
@@ -3363,7 +3380,17 @@ export const FeesView: React.FC<FeesViewProps> = ({
                       filteredDemandStudents.map((r) => (
                       <tr key={r.student.id} className="hover:bg-slate-50/80">
                         <td className="py-3 px-4">
-                          <div className="font-bold text-slate-900">{r.student.name}</div>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onOpenStudentProfile &&
+                              onOpenStudentProfile(r.student.id, 'general', 'demand_slip')
+                            }
+                            title="Open Complete Member Profile (Attendance, Fees & Details)"
+                            className="font-bold text-slate-900 hover:text-indigo-600 hover:underline text-left cursor-pointer block"
+                          >
+                            {r.student.name}
+                          </button>
                           <div className="text-[11px] font-mono text-slate-500">
                             {r.student.admissionNo} • {r.stopDisplay}
                           </div>
@@ -3907,7 +3934,17 @@ export const FeesView: React.FC<FeesViewProps> = ({
                     {matrixRows.map((row) => (
                       <tr key={row.student.id} className="hover:bg-slate-50">
                         <td className="py-2.5 px-3">
-                          <div className="font-bold text-slate-900">{row.student.name}</div>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onOpenStudentProfile &&
+                              onOpenStudentProfile(row.student.id, 'general', 'monthly_matrix')
+                            }
+                            title="Open Complete Member Profile (Attendance, Fees & Details)"
+                            className="font-bold text-slate-900 hover:text-indigo-600 hover:underline text-left cursor-pointer block"
+                          >
+                            {row.student.name}
+                          </button>
                           <div className="font-mono text-[10px] text-slate-500">
                             {row.student.admissionNo} • {row.student.class}-{row.student.section}
                           </div>
@@ -4426,7 +4463,19 @@ export const FeesView: React.FC<FeesViewProps> = ({
                             <td className="p-2.5 font-bold text-slate-600 bg-slate-50/60 w-32">Admission / ID:</td>
                             <td className="p-2.5 font-mono font-bold text-slate-900">{selectedMember.admissionNo}</td>
                             <td className="p-2.5 font-bold text-slate-600 bg-slate-50/60 w-28">Member Name:</td>
-                            <td className="p-2.5 font-bold text-slate-900">{selectedMember.name}</td>
+                            <td className="p-2.5 font-bold text-slate-900">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onOpenStudentProfile &&
+                                  onOpenStudentProfile(selectedMember.id, 'general', 'collect')
+                                }
+                                title="Open Complete Member Profile (Attendance, Fees & Details)"
+                                className="font-bold text-indigo-700 hover:text-indigo-900 hover:underline text-left cursor-pointer"
+                              >
+                                {selectedMember.name}
+                              </button>
+                            </td>
                           </tr>
                           <tr>
                             <td className="p-2.5 font-bold text-slate-600 bg-slate-50/60">Class &amp; Type:</td>

@@ -30,6 +30,7 @@ interface RoutesViewProps {
     routeIdOrCode: string,
     payload: { arrivalTime?: string; departureTime?: string }
   ) => Promise<void>;
+  onOpenMemberProfile?: (memberId: string, tab?: string) => void;
 }
 
 export const RoutesView: React.FC<RoutesViewProps> = ({
@@ -45,6 +46,7 @@ export const RoutesView: React.FC<RoutesViewProps> = ({
   initialSubTab = 'routes',
   onOpenPrintPack,
   onUpdateRouteTimings,
+  onOpenMemberProfile,
 }) => {
   const [activeTab, setActiveTab] = useState<'routes' | 'multi_trips' | 'villages_stops' | 'pack'>(
     initialSubTab === 'services'
@@ -857,7 +859,14 @@ export const RoutesView: React.FC<RoutesViewProps> = ({
                                   {vilMembers.map((m, mIdx) => (
                                     <div key={m.id} className="py-1 flex items-center justify-between gap-2 text-[11px]">
                                       <div>
-                                        <span className="font-bold text-slate-900">{mIdx + 1}. {m.name}</span>
+                                        <button
+                                          type="button"
+                                          onClick={() => onOpenMemberProfile && onOpenMemberProfile(m.id, 'general')}
+                                          title="Open Complete Member Profile"
+                                          className="font-bold text-slate-900 hover:text-indigo-600 hover:underline text-left cursor-pointer"
+                                        >
+                                          {mIdx + 1}. {m.name}
+                                        </button>
                                         <span className="text-slate-500 font-mono text-[10px] ml-1">({m.admissionNo})</span>
                                       </div>
                                       <span className="text-slate-600 font-semibold shrink-0">{m.class}-{m.section}</span>
@@ -952,7 +961,16 @@ export const RoutesView: React.FC<RoutesViewProps> = ({
                                         <tr key={m.id} className="hover:bg-slate-50">
                                           <td className="py-2 px-2.5 font-mono text-slate-400">{idx + 1}</td>
                                           <td className="py-2 px-2.5 font-mono font-bold text-slate-700">{m.admissionNo}</td>
-                                          <td className="py-2 px-2.5 font-bold text-slate-900">{m.name}</td>
+                                          <td className="py-2 px-2.5">
+                                            <button
+                                              type="button"
+                                              onClick={() => onOpenMemberProfile && onOpenMemberProfile(m.id, 'general')}
+                                              title="Open Complete Member Profile (Attendance, Fees & Details)"
+                                              className="font-bold text-slate-900 hover:text-indigo-600 hover:underline text-left cursor-pointer"
+                                            >
+                                              {m.name}
+                                            </button>
+                                          </td>
                                           <td className="py-2 px-2.5 font-semibold text-slate-700">{m.class}-{m.section}</td>
                                           <td className="py-2 px-2.5 text-slate-600">{m.fatherName || '—'}</td>
                                           <td className="py-2 px-2.5 text-emerald-700 font-semibold">{m.pickupDropStopName || m.villageName}</td>

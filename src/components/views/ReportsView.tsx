@@ -46,6 +46,7 @@ interface ReportsViewProps {
   staffAdvances?: StaffAdvanceRecord[];
   odometerLogs?: OdometerLog[];
   initialSubTab?: string;
+  onOpenMemberProfile?: (memberId: string, tab?: string, returnSubTab?: string) => void;
 }
 
 export const ReportsView: React.FC<ReportsViewProps> = ({
@@ -65,6 +66,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
   staffAdvances = [],
   odometerLogs = [],
   initialSubTab = 'members',
+  onOpenMemberProfile,
 }) => {
   const resolveReportTab = (sub?: string): 'members' | 'fleet' | 'finance' | 'payroll' | 'routes' => {
     if (sub === 'fleet' || sub === 'finance' || sub === 'payroll' || sub === 'routes') return sub;
@@ -648,7 +650,16 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
                   <tr key={s.id} className="hover:bg-slate-50">
                     <td className="py-2.5 px-3 font-mono font-bold text-slate-900">{s.admissionNo}</td>
                     <td className="py-2.5 px-3">
-                      <div className="font-bold text-slate-900">{s.name}</div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onOpenMemberProfile && onOpenMemberProfile(s.id, 'general', reportType)
+                        }
+                        title="Open Complete Member Profile (Attendance, Fees & Details)"
+                        className="font-bold text-slate-900 hover:text-indigo-600 hover:underline text-left cursor-pointer block"
+                      >
+                        {s.name}
+                      </button>
                       <div className="text-[10px] text-slate-500">{s.memberType}</div>
                     </td>
                     <td className="py-2.5 px-3">

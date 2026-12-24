@@ -97,6 +97,7 @@ interface DailyOperationsViewProps {
     confirmedBy?: string;
     remarks?: string;
   }) => Promise<any>;
+  onOpenMemberProfile?: (memberId: string, tab?: string, returnSubTab?: string) => void;
 }
 
 interface SummaryTimingOverride {
@@ -190,6 +191,7 @@ export const DailyOperationsView: React.FC<DailyOperationsViewProps> = ({
   onOpenPrintPack,
   onSaveAbsenteeCall,
   onConfirmEarlyArrival,
+  onOpenMemberProfile,
 }) => {
   const isReadOnly = currentRole === 'Principal';
   const isAssistant = currentRole === 'Transport Assistant';
@@ -3870,7 +3872,21 @@ export const DailyOperationsView: React.FC<DailyOperationsViewProps> = ({
                                     isSuspended ? 'text-rose-600' : 'text-slate-900'
                                   }`}
                                 >
-                                  <span>{rec.studentName}</span>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      onOpenMemberProfile &&
+                                      onOpenMemberProfile(
+                                        stuObj?.id || rec.studentId || rec.admissionNo,
+                                        'general',
+                                        boardMode
+                                      )
+                                    }
+                                    title="Open Complete Member Profile (Attendance, Fees & Details)"
+                                    className="hover:text-indigo-600 hover:underline text-left cursor-pointer"
+                                  >
+                                    {rec.studentName}
+                                  </button>
                                   {isDraftModified ? (
                                     <span className="px-1.5 py-0.5 rounded text-[9px] font-extrabold uppercase bg-amber-100 text-amber-900 border border-amber-300">
                                       {isRecordSaved
@@ -4198,9 +4214,21 @@ export const DailyOperationsView: React.FC<DailyOperationsViewProps> = ({
                         >
                           <div className="space-y-1 min-w-0">
                             <div className="flex items-center gap-2 flex-wrap">
-                              <span className="font-bold text-xs text-slate-900">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onOpenMemberProfile &&
+                                  onOpenMemberProfile(
+                                    rec.studentId || rec.admissionNo,
+                                    'general',
+                                    boardMode
+                                  )
+                                }
+                                title="Open Complete Member Profile (Attendance, Fees & Details)"
+                                className="font-bold text-xs text-slate-900 hover:text-indigo-600 hover:underline text-left cursor-pointer"
+                              >
                                 {rec.studentName}
-                              </span>
+                              </button>
                               <span className="text-[11px] font-mono text-slate-500">
                                 ({rec.admissionNo})
                               </span>
@@ -4730,7 +4758,17 @@ export const DailyOperationsView: React.FC<DailyOperationsViewProps> = ({
                         return (
                           <tr key={stu.id} className="hover:bg-slate-50">
                             <td className="py-2 px-3 font-bold text-slate-900 sticky left-0 bg-white">
-                              {stu.name}
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onOpenMemberProfile &&
+                                  onOpenMemberProfile(stu.id, 'attendance', 'calendar')
+                                }
+                                title="Open Complete Member Profile (Attendance, Fees & Details)"
+                                className="font-bold text-slate-900 hover:text-indigo-600 hover:underline text-left cursor-pointer"
+                              >
+                                {stu.name}
+                              </button>
                               <span className="block text-[9px] font-mono text-slate-400">
                                 {stu.admissionNo}
                               </span>
@@ -5362,13 +5400,19 @@ export const DailyOperationsView: React.FC<DailyOperationsViewProps> = ({
                             )}
                           </td>
                           <td className="border border-slate-200 p-2">
-                            <div
-                              className={`font-bold ${
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onOpenMemberProfile &&
+                                onOpenMemberProfile(m.id, 'general', 'pack')
+                              }
+                              title="Open Complete Member Profile (Attendance, Fees & Details)"
+                              className={`font-bold hover:text-indigo-600 hover:underline text-left cursor-pointer block ${
                                 isSuspended ? 'text-red-600' : 'text-slate-900'
                               }`}
                             >
                               {m.name}
-                            </div>
+                            </button>
                             <div
                               className={`text-[10px] font-mono ${
                                 isSuspended ? 'text-red-500' : 'text-slate-500'
@@ -5855,7 +5899,17 @@ export const DailyOperationsView: React.FC<DailyOperationsViewProps> = ({
                                 {item.campus}
                               </span>
                               <div>
-                                <div className="font-bold text-slate-900">{s.name}</div>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    onOpenMemberProfile &&
+                                    onOpenMemberProfile(s.id, 'attendance', 'call_absentees')
+                                  }
+                                  title="Open Complete Member Profile (Attendance, Fees & Details)"
+                                  className="font-bold text-slate-900 hover:text-indigo-600 hover:underline text-left cursor-pointer block"
+                                >
+                                  {s.name}
+                                </button>
                                 <div className="text-[11px] text-slate-500 font-mono">
                                   {s.admissionNo} • {s.class}-{s.section}
                                 </div>
@@ -7307,9 +7361,17 @@ export const DailyOperationsView: React.FC<DailyOperationsViewProps> = ({
                                     {idx + 1}
                                   </td>
                                   <td className="py-2.5 px-3">
-                                    <div className="font-bold text-slate-900">
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        onOpenMemberProfile &&
+                                        onOpenMemberProfile(item.student.id, 'attendance', 'unmarked_mismatch')
+                                      }
+                                      title="Open Complete Member Profile (Attendance, Fees & Details)"
+                                      className="font-bold text-slate-900 hover:text-indigo-600 hover:underline text-left cursor-pointer block"
+                                    >
                                       {item.student.name}
-                                    </div>
+                                    </button>
                                     <div className="font-mono text-[10px] text-slate-500">
                                       {item.student.admissionNo} • {item.student.mobile}
                                     </div>

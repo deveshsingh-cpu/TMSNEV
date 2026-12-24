@@ -108,6 +108,7 @@ interface AccountsViewProps {
   onDeleteVoucher?: (id: string, reason?: string) => Promise<void>;
   onRefreshData?: () => Promise<void>;
   isRefreshingData?: boolean;
+  onOpenMemberProfile?: (memberId: string, tab?: string, returnSubTab?: string) => void;
 }
 
 export const AccountsView: React.FC<AccountsViewProps> = ({
@@ -147,6 +148,7 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
   onDeleteVoucher,
   onRefreshData,
   isRefreshingData = false,
+  onOpenMemberProfile,
 }) => {
   const expenseHeads = React.useMemo(() => {
     const getBucket = (h: ExpenseHead) => {
@@ -4826,8 +4828,21 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
           <div className="bg-white rounded-2xl border border-slate-200 shadow-2xs overflow-hidden">
             <div className="p-4 border-b border-slate-100 flex items-center justify-between">
               <div>
-                <h3 className="font-bold text-slate-900 text-sm">
-                  Fee Statement &amp; Running Ledger: {selectedStudent?.name} ({selectedStudent?.admissionNo})
+                <h3 className="font-bold text-slate-900 text-sm flex items-center gap-1.5 flex-wrap">
+                  <span>Fee Statement &amp; Running Ledger:</span>
+                  {selectedStudent ? (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onOpenMemberProfile &&
+                        onOpenMemberProfile(selectedStudent.id, 'general', 'student_ledger')
+                      }
+                      title="Open Complete Member Profile (Attendance, Fees & Details)"
+                      className="text-indigo-700 hover:text-indigo-900 hover:underline cursor-pointer"
+                    >
+                      {selectedStudent.name} ({selectedStudent.admissionNo})
+                    </button>
+                  ) : null}
                 </h3>
                 <span className="text-xs text-slate-500">Debit = Fee Billed, Credit = Cash/Bank Receipt Received</span>
               </div>
@@ -5387,7 +5402,19 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
                                               <td className="py-2 px-3 font-mono font-bold text-slate-700">
                                                 {student.admissionNo}
                                               </td>
-                                              <td className="py-2 px-3 font-bold text-slate-900">{student.name}</td>
+                                              <td className="py-2 px-3">
+                                                <button
+                                                  type="button"
+                                                  onClick={() =>
+                                                    onOpenMemberProfile &&
+                                                    onOpenMemberProfile(student.id, 'general', 'route_outstanding')
+                                                  }
+                                                  title="Open Complete Member Profile (Attendance, Fees & Details)"
+                                                  className="font-bold text-slate-900 hover:text-indigo-600 hover:underline text-left cursor-pointer"
+                                                >
+                                                  {student.name}
+                                                </button>
+                                              </td>
                                               <td className="py-2 px-2.5">
                                                 {student.class}{student.section ? `-${student.section}` : ''}
                                               </td>
@@ -5720,7 +5747,17 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
                       return (
                         <tr key={student.id} className="hover:bg-slate-50/80">
                           <td className="py-3 px-4">
-                            <div className="font-bold text-slate-900">{student.name}</div>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onOpenMemberProfile &&
+                                onOpenMemberProfile(student.id, 'general', 'demand_slip')
+                              }
+                              title="Open Complete Member Profile (Attendance, Fees & Details)"
+                              className="font-bold text-slate-900 hover:text-indigo-600 hover:underline text-left cursor-pointer block"
+                            >
+                              {student.name}
+                            </button>
                             <div className="text-[11px] font-mono text-slate-500">
                               {student.admissionNo} • {getStudentStopDisplay(student)}
                             </div>

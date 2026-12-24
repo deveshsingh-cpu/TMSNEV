@@ -3,7 +3,7 @@ import {
   Search, Plus, AlertTriangle, X, Eye, Trash2, RotateCcw,
   Camera, Edit2, Printer, FileText, Upload, Download,
   MapPin, Award, PhoneCall, Gavel, IndianRupee, ShieldAlert, Check, Ban,
-  MessageSquareWarning, CheckCircle2
+  MessageSquareWarning, CheckCircle2, ArrowLeft
 } from 'lucide-react';
 import {
   StudentMember, CampusId, Village, Route, CampusMaster, MemberTypeMaster,
@@ -50,6 +50,9 @@ interface MembersViewProps {
   initialStatusFilter?: string;
   externalOpenMemberId?: string | null;
   externalOpenProfileTab?: string | null;
+  openedExternally?: boolean;
+  canGoBack?: boolean;
+  onGoBack?: () => void;
   onClearExternalMemberId?: () => void;
   onSaveStudent: (student: Partial<StudentMember>) => Promise<void>;
   onDeleteStudent: (id: string) => Promise<void>;
@@ -151,6 +154,9 @@ export const MembersView: React.FC<MembersViewProps> = ({
   initialStatusFilter = 'all',
   externalOpenMemberId,
   externalOpenProfileTab,
+  openedExternally = false,
+  canGoBack = false,
+  onGoBack,
   onClearExternalMemberId,
   onSaveStudent,
   onDeleteStudent,
@@ -176,7 +182,8 @@ export const MembersView: React.FC<MembersViewProps> = ({
   onAdminReviewMemberRequest,
 }) => {
   const todayStr = new Date().toISOString().split('T')[0];
-  const isReadOnly = currentRole === 'Principal';
+  const isAttendanceOnlyRole = currentRole === 'Attendance Incharge';
+  const isReadOnly = currentRole === 'Principal' || isAttendanceOnlyRole;
   const canInitiateSuspension = currentRole === 'Admin' || currentRole === 'Transport Coordinator';
   const isAssistant = currentRole === 'Transport Assistant';
   const lockedCampus = isAssistant && userCampus && userCampus !== 'All' ? userCampus : null;
@@ -2323,7 +2330,21 @@ export const MembersView: React.FC<MembersViewProps> = ({
                             </span>
                           </td>
                           <td className="py-3.5 px-3">
-                            <div className="font-bold text-slate-900">{req.memberName}</div>
+                            {req.memberId ? (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setProfileMemberId(req.memberId || null);
+                                  setProfileTab('general');
+                                }}
+                                title="Open Complete Member Profile"
+                                className="font-bold text-slate-900 hover:text-indigo-600 hover:underline text-left cursor-pointer block"
+                              >
+                                {req.memberName}
+                              </button>
+                            ) : (
+                              <div className="font-bold text-slate-900">{req.memberName}</div>
+                            )}
                             <div className="text-[11px] text-slate-500">
                               ID: {req.admissionNo || 'New'} &bull; {req.className}-{req.section} &bull; {req.villageName} ({req.routeCode})
                             </div>
@@ -3584,12 +3605,35 @@ export const MembersView: React.FC<MembersViewProps> = ({
                     )}
                   </div>
                 </div>
-                <button
-                  onClick={() => setProfileMemberId(null)}
-                  className="p-2 rounded-xl bg-slate-800 text-slate-300 hover:text-white hover:bg-slate-700 cursor-pointer self-end sm:self-center"
-                >
-                  <X className="w-5 h-5" />
-                </button>
+                <div className="flex items-center gap-2 self-end sm:self-center">
+                  {canGoBack && onGoBack && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setProfileMemberId(null);
+                        onGoBack();
+                      }}
+                      className="px-3 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs flex items-center gap-1.5 cursor-pointer shadow-xs"
+                      title="Return to Previous Screen"
+                    >
+                      <ArrowLeft className="w-4 h-4" />
+                      <span>Back</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setProfileMemberId(null);
+                      if (openedExternally && onGoBack) {
+                        onGoBack();
+                      }
+                    }}
+                    className="p-2 rounded-xl bg-slate-800 text-slate-300 hover:text-white hover:bg-slate-700 cursor-pointer"
+                    title={openedExternally ? 'Close & Return to Previous Screen' : 'Close Profile'}
+                  >
+                    <X className="w-5 h-5" />
+                  </button>
+                </div>
               </div>
 
               {/* Quick Action Bar inside Member Profile */}
@@ -3607,12 +3651,21 @@ export const MembersView: React.FC<MembersViewProps> = ({
                     <span>Collect Fees</span>
                   </button>
                 )}
+                {!isAttendanceOnlyRole && (
+                  <button
+                    onClick={() => setProfileTab('followups')}
+                    className="px-3.5 py-1.5 bg-slate-800 hover:bg-slate-700 text-white font-semibold rounded-xl text-xs border border-slate-700 flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <PhoneCall className="w-3.5 h-3.5 text-emerald-400" />
+                    <span>{isReadOnly ? 'Fee Follow-Ups' : 'Record Fee Follow-Up / Feedback'}</span>
+                  </button>
+                )}
                 <button
-                  onClick={() => setProfileTab('followups')}
+                  onClick={() => setProfileTab('attendance')}
                   className="px-3.5 py-1.5 bg-slate-800 hover:bg-slate-700 text-white font-semibold rounded-xl text-xs border border-slate-700 flex items-center gap-1.5 cursor-pointer"
                 >
-                  <PhoneCall className="w-3.5 h-3.5 text-emerald-400" />
-                  <span>{isReadOnly ? 'Fee Follow-Ups' : 'Record Fee Follow-Up / Feedback'}</span>
+                  <CheckCircle2 className="w-3.5 h-3.5 text-sky-400" />
+                  <span>Attendance ({memberAttendance.length})</span>
                 </button>
                 <button
                   onClick={() => setProfileTab('discipline')}
@@ -3621,13 +3674,15 @@ export const MembersView: React.FC<MembersViewProps> = ({
                   <Gavel className="w-3.5 h-3.5 text-rose-400" />
                   <span>Discipline Irregularity Reporting</span>
                 </button>
-                <button
-                  onClick={() => setProfileTab('warning_letters')}
-                  className="px-3.5 py-1.5 bg-slate-800 hover:bg-slate-700 text-white font-semibold rounded-xl text-xs border border-slate-700 flex items-center gap-1.5 cursor-pointer"
-                >
-                  <FileText className="w-3.5 h-3.5 text-rose-400" />
-                  <span>Warning Letters ({memberWarningLetters.length})</span>
-                </button>
+                {!isAttendanceOnlyRole && (
+                  <button
+                    onClick={() => setProfileTab('warning_letters')}
+                    className="px-3.5 py-1.5 bg-slate-800 hover:bg-slate-700 text-white font-semibold rounded-xl text-xs border border-slate-700 flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <FileText className="w-3.5 h-3.5 text-rose-400" />
+                    <span>Warning Letters ({memberWarningLetters.length})</span>
+                  </button>
+                )}
                 <button
                   onClick={() => setProfileTab('complaints')}
                   className="px-3.5 py-1.5 bg-slate-800 hover:bg-slate-700 text-white font-semibold rounded-xl text-xs border border-slate-700 flex items-center gap-1.5 cursor-pointer"
@@ -3655,10 +3710,14 @@ export const MembersView: React.FC<MembersViewProps> = ({
             <div className="bg-slate-100 px-6 pt-3 border-b border-slate-200 flex flex-wrap gap-1.5">
               {[
                 { key: 'general', label: '1- General Info' },
-                { key: 'fees', label: `Fees & Receipts (${memberReceipts.length})` },
-                { key: 'fee_structure', label: '2- Fee Structure' },
-                { key: 'followups', label: `Fee Follow-Ups (${memberFollowUps.length})` },
-                { key: 'warning_letters', label: `Warning Letters (${memberWarningLetters.length})` },
+                ...(!isAttendanceOnlyRole
+                  ? [
+                      { key: 'fees', label: `Fees & Receipts (${memberReceipts.length})` },
+                      { key: 'fee_structure', label: '2- Fee Structure' },
+                      { key: 'followups', label: `Fee Follow-Ups (${memberFollowUps.length})` },
+                      { key: 'warning_letters', label: `Warning Letters (${memberWarningLetters.length})` },
+                    ]
+                  : []),
                 { key: 'discipline', label: `Discipline & Behaviour (${memberDisciplines.length})` },
                 { key: 'complaints', label: `Complaint & Feedback (${memberComplaints.length})` },
                 { key: 'attendance', label: `3- Attendance (${memberAttendance.length})` },

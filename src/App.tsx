@@ -87,6 +87,8 @@ import {
   AlertTriangle,
   BellRing,
   ArrowRight,
+  ArrowLeft,
+  Home,
   Loader2,
 } from 'lucide-react';
 import {
@@ -138,6 +140,8 @@ export function App() {
 
   const [activeNav, setActiveNav] = useState<NavItemKey>('dashboard');
   const [activeSubTab, setActiveSubTab] = useState<string>('');
+  const [navHistory, setNavHistory] = useState<Array<{ navKey: NavItemKey; subTab: string }>>([]);
+  const [memberProfileOpenedExternally, setMemberProfileOpenedExternally] = useState<boolean>(false);
   const [unauthScreen, setUnauthScreen] = useState<'public_website' | 'transport_login'>('public_website');
   const [loading, setLoading] = useState<boolean>(() => !getCachedBootstrap());
   const [error, setError] = useState<string | null>(null);
@@ -696,6 +700,8 @@ export function App() {
     }
     setActiveNav('dashboard');
     setActiveSubTab('');
+    setNavHistory([]);
+    setMemberProfileOpenedExternally(false);
     await loadAllData();
   };
 
@@ -709,6 +715,22 @@ export function App() {
     }
     setActiveNav('dashboard');
     setActiveSubTab('');
+    setNavHistory([]);
+    setMemberProfileOpenedExternally(false);
+  };
+
+  const pushCurrentToHistory = (overrideSubTab?: string) => {
+    const entry = {
+      navKey: activeNav,
+      subTab: overrideSubTab !== undefined ? overrideSubTab : activeSubTab,
+    };
+    setNavHistory((prev) => {
+      const last = prev[prev.length - 1];
+      if (last && last.navKey === entry.navKey && last.subTab === entry.subTab) {
+        return prev;
+      }
+      return [...prev.slice(-39), entry];
+    });
   };
 
   // --- Navigation Handler with Sub-Tab & Role Authorization Guard ---
@@ -742,6 +764,12 @@ export function App() {
       ) {
         targetSubTab = 'arrival';
       }
+      if (normalizedKey !== activeNav || targetSubTab !== activeSubTab) {
+        pushCurrentToHistory();
+      }
+      setMemberProfileOpenedExternally(false);
+      setExternalOpenMemberId(null);
+      setExternalOpenMemberTab(null);
       setActiveNav(normalizedKey);
       setActiveSubTab(targetSubTab);
       return;
@@ -817,6 +845,12 @@ export function App() {
       targetSubTab = 'members';
     }
 
+    if (normalizedKey !== activeNav || targetSubTab !== activeSubTab) {
+      pushCurrentToHistory();
+    }
+    setMemberProfileOpenedExternally(false);
+    setExternalOpenMemberId(null);
+    setExternalOpenMemberTab(null);
     setActiveNav(normalizedKey);
     setActiveSubTab(targetSubTab);
 
@@ -833,14 +867,69 @@ export function App() {
     }
   };
 
-  const handleOpenMemberProfileFromAnywhere = (memberId: string, initialTab?: string) => {
-    setExternalOpenMemberId(memberId);
-    setExternalOpenMemberTab(initialTab || null);
+  const handleGoHome = () => {
+    if (activeNav !== 'dashboard' || memberProfileOpenedExternally) {
+      if (!memberProfileOpenedExternally) {
+        pushCurrentToHistory();
+      }
+      setMemberProfileOpenedExternally(false);
+      setExternalOpenMemberId(null);
+      setExternalOpenMemberTab(null);
+      setActiveNav('dashboard');
+      setActiveSubTab('');
+    }
+  };
+
+  const handleGoBack = () => {
+    setMemberProfileOpenedExternally(false);
+    setExternalOpenMemberId(null);
+    setExternalOpenMemberTab(null);
+    if (navHistory.length > 0) {
+      const target = navHistory[navHistory.length - 1];
+      setNavHistory((prev) => prev.slice(0, -1));
+      setActiveNav(target.navKey);
+      setActiveSubTab(target.subTab);
+    } else if (activeNav !== 'dashboard') {
+      setActiveNav('dashboard');
+      setActiveSubTab('');
+    }
+  };
+
+  const handleOpenMemberProfileFromAnywhere = (
+    memberIdOrAdmNo: string,
+    initialTab?: string,
+    returnSubTab?: string
+  ) => {
+    const cleanKey = String(memberIdOrAdmNo || '').trim();
+    if (!cleanKey) return;
+    const matched =
+      students.find((s) => s.id === cleanKey) ||
+      students.find(
+        (s) => String(s.admissionNo || '').trim().toLowerCase() === cleanKey.toLowerCase()
+      );
+    const resolvedId = matched ? matched.id : cleanKey;
+
+    if (activeNav !== 'members' || !memberProfileOpenedExternally) {
+      pushCurrentToHistory(returnSubTab);
+    }
+    setMemberProfileOpenedExternally(activeNav !== 'members' || memberProfileOpenedExternally);
+    setExternalOpenMemberId(resolvedId);
+    setExternalOpenMemberTab(
+      activeRole === 'Attendance Incharge' &&
+        initialTab &&
+        ['fees', 'fee_structure', 'followups', 'warning_letters'].includes(initialTab)
+        ? 'attendance'
+        : initialTab || (activeRole === 'Attendance Incharge' ? 'attendance' : 'general')
+    );
     setActiveNav('members');
     setActiveSubTab('all');
   };
 
   const handleQuickCollectFeeForMember = (memberId: string) => {
+    pushCurrentToHistory();
+    setMemberProfileOpenedExternally(false);
+    setExternalOpenMemberId(null);
+    setExternalOpenMemberTab(null);
     setPreselectedFeeMemberId(memberId);
     setActiveNav('fees');
     setActiveSubTab('collect');
@@ -2467,23 +2556,61 @@ export function App() {
       <div className="flex-1 flex flex-col min-w-0">
         {/* Top Header Bar */}
         <header className="bg-white border-b border-slate-200/80 px-3 py-2.5 sm:px-6 sm:py-3.5 sticky top-0 z-20 flex flex-wrap items-center justify-between gap-2.5 sm:gap-4 shadow-2xs print:hidden">
-          <div className="flex items-center gap-2.5 sm:gap-3">
-            <div className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl bg-slate-900 text-amber-400 flex items-center justify-center font-bold shadow-xs shrink-0">
-              <Bus className="w-4 h-4 sm:w-5 sm:h-5" />
+          <div className="flex items-center gap-2 sm:gap-3">
+            {/* Home & Back Navigation Buttons */}
+            <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-xl border border-slate-200 shrink-0">
+              <button
+                type="button"
+                onClick={handleGoHome}
+                title="Go to Home / Dashboard"
+                className={`flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
+                  activeNav === 'dashboard' && !memberProfileOpenedExternally
+                    ? 'bg-slate-900 text-amber-400 shadow-2xs'
+                    : 'text-slate-700 hover:bg-white hover:text-slate-950'
+                }`}
+              >
+                <Home className="w-3.5 h-3.5" />
+                <span className="hidden md:inline">Home</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleGoBack}
+                disabled={navHistory.length === 0 && activeNav === 'dashboard' && !memberProfileOpenedExternally}
+                title="Back to Previous Screen"
+                className={`flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-bold transition-colors ${
+                  navHistory.length > 0 || activeNav !== 'dashboard' || memberProfileOpenedExternally
+                    ? 'bg-white text-slate-900 hover:bg-amber-50 hover:text-amber-900 border border-slate-200/80 shadow-2xs cursor-pointer'
+                    : 'text-slate-400 cursor-not-allowed opacity-60'
+                }`}
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+                <span>Back</span>
+              </button>
             </div>
-            <div>
-              <div className="flex items-center gap-2">
-                <h1 className="text-sm sm:text-base font-bold text-slate-900 tracking-tight">
-                  {config.schoolName}
-                </h1>
-                <span className="px-2 py-0.5 text-[10px] sm:text-[11px] font-mono font-semibold bg-amber-100 text-amber-900 rounded-md">
-                  {config.currentAcademicSession || config.academicYear || '2026-2027'}
-                </span>
+
+            <button
+              type="button"
+              onClick={handleGoHome}
+              title="Go to Home / Dashboard"
+              className="flex items-center gap-2 sm:gap-2.5 text-left cursor-pointer group"
+            >
+              <div className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl bg-slate-900 text-amber-400 flex items-center justify-center font-bold shadow-xs shrink-0 group-hover:bg-slate-800 transition-colors">
+                <Bus className="w-4 h-4 sm:w-5 sm:h-5" />
               </div>
-              <p className="text-xs text-slate-500 hidden sm:block">
-                {config.tagline} {config.address ? `• ${config.address}` : ''}
-              </p>
-            </div>
+              <div>
+                <div className="flex items-center gap-2">
+                  <h1 className="text-sm sm:text-base font-bold text-slate-900 tracking-tight group-hover:text-amber-700 transition-colors">
+                    {config.schoolName}
+                  </h1>
+                  <span className="px-2 py-0.5 text-[10px] sm:text-[11px] font-mono font-semibold bg-amber-100 text-amber-900 rounded-md">
+                    {config.currentAcademicSession || config.academicYear || '2026-2027'}
+                  </span>
+                </div>
+                <p className="text-xs text-slate-500 hidden sm:block">
+                  {config.tagline} {config.address ? `• ${config.address}` : ''}
+                </p>
+              </div>
+            </button>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -2762,6 +2889,9 @@ export function App() {
                   }
                   externalOpenMemberId={externalOpenMemberId}
                   externalOpenProfileTab={externalOpenMemberTab}
+                  openedExternally={memberProfileOpenedExternally}
+                  canGoBack={navHistory.length > 0 || memberProfileOpenedExternally}
+                  onGoBack={handleGoBack}
                   onClearExternalMemberId={() => {
                     setExternalOpenMemberId(null);
                     setExternalOpenMemberTab(null);
@@ -2844,6 +2974,9 @@ export function App() {
                   initialSubTab={activeSubTab || 'routes'}
                   onOpenPrintPack={handleOpenPrintPack}
                   onUpdateRouteTimings={isPrincipal ? undefined : handleUpdateRouteTimings}
+                  onOpenMemberProfile={(memberId, tab) =>
+                    handleOpenMemberProfileFromAnywhere(memberId, tab)
+                  }
                 />
               )}
 
@@ -2900,6 +3033,9 @@ export function App() {
                   onOpenPrintPack={handleOpenPrintPack}
                   onSaveAbsenteeCall={handleSaveAbsenteeCall}
                   onConfirmEarlyArrival={handleConfirmEarlyArrival}
+                  onOpenMemberProfile={(memberId, tab, returnSubTab) =>
+                    handleOpenMemberProfileFromAnywhere(memberId, tab, returnSubTab)
+                  }
                 />
               )}
 
@@ -2935,8 +3071,8 @@ export function App() {
                   onSuspendStudent={isPrincipal ? undefined : handleSuspendStudent}
                   onPrintReceipt={() => window.print()}
                   onPrintWarningLetter={() => window.print()}
-                  onOpenStudentProfile={(studentId, initialTab) =>
-                    handleOpenMemberProfileFromAnywhere(studentId, initialTab)
+                  onOpenStudentProfile={(studentId, initialTab, returnSubTab) =>
+                    handleOpenMemberProfileFromAnywhere(studentId, initialTab, returnSubTab)
                   }
                 />
               )}
@@ -2987,9 +3123,16 @@ export function App() {
                       ? 'vehicle_ledger'
                       : activeSubTab === 'student_ledger'
                       ? 'student_ledger'
+                      : activeSubTab === 'route_outstanding'
+                      ? 'route_outstanding'
+                      : activeSubTab === 'demand_slip'
+                      ? 'demand_slip'
                       : activeSubTab === 'trial_balance'
                       ? 'trial_balance'
                       : 'day_book'
+                  }
+                  onOpenMemberProfile={(memberId, tab, returnSubTab) =>
+                    handleOpenMemberProfileFromAnywhere(memberId, tab, returnSubTab)
                   }
                   onTabChange={(tab) => {
                     setActiveSubTab(tab);
@@ -3045,6 +3188,9 @@ export function App() {
                   staffAdvances={staffAdvances}
                   odometerLogs={odometerLogs}
                   initialSubTab={activeSubTab || 'members'}
+                  onOpenMemberProfile={(memberId, tab, returnSubTab) =>
+                    handleOpenMemberProfileFromAnywhere(memberId, tab, returnSubTab)
+                  }
                 />
               )}
 
