@@ -701,6 +701,8 @@ export const FeesView: React.FC<FeesViewProps> = ({
   const [folOutcome, setFolOutcome] = useState<FollowUpRecord['outcome']>('Promise to Pay');
   const [folPromiseDate, setFolPromiseDate] = useState('');
   const [folNotes, setFolNotes] = useState('');
+  const [isSavingFollowUp, setIsSavingFollowUp] = useState(false);
+  const [followUpFeedback, setFollowUpFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   useEffect(() => {
     const st = scopedStudents.find((s) => s.id === folStudentId);
@@ -1397,26 +1399,47 @@ export const FeesView: React.FC<FeesViewProps> = ({
 
   const handleSaveFollowUpSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!onAddFollowUp) return;
+    if (!onAddFollowUp || isSavingFollowUp) return;
     const st = scopedStudents.find((s) => s.id === folStudentId);
     if (!st) return;
-    await onAddFollowUp({
-      date: folDate || todayStr,
-      studentId: st.id,
-      admissionNo: st.admissionNo,
-      studentName: st.name,
-      campus: getStudentCampus(st, routes),
-      contactPerson: folContactPerson || st.fatherName,
-      phone: folPhone || st.mobile,
-      overdueAmount: st.balanceDue,
-      promiseDate: folPromiseDate || undefined,
-      outcome: folOutcome,
-      notes: folNotes || 'Called parent regarding transport fee deposit.',
-      officerName: `${currentRole} (${getStudentCampus(st, routes)} Campus)`,
-    });
-    setIsFollowUpModalOpen(false);
-    setFolNotes('');
-    setFolPromiseDate('');
+    setIsSavingFollowUp(true);
+    setFollowUpFeedback(null);
+    try {
+      await onAddFollowUp({
+        date: folDate || todayStr,
+        callDate: folDate || todayStr,
+        studentId: st.id,
+        admissionNo: st.admissionNo,
+        studentName: st.name,
+        campus: getStudentCampus(st, routes),
+        contactPerson: folContactPerson || st.fatherName || 'Parent',
+        contactedPerson: folContactPerson || st.fatherName || 'Parent',
+        phone: folPhone || st.mobile || '',
+        overdueAmount: st.balanceDue,
+        promiseDate: folPromiseDate || undefined,
+        promisedPayDate: folPromiseDate || undefined,
+        outcome: folOutcome,
+        callOutcome: folOutcome as any,
+        notes: folNotes.trim() || 'Called parent regarding transport fee deposit.',
+        remarks: folNotes.trim() || 'Called parent regarding transport fee deposit.',
+        officerName: `${currentRole} (${getStudentCampus(st, routes)} Campus)`,
+        recordedBy: `${currentRole} (${getStudentCampus(st, routes)} Campus)`,
+      });
+      setIsFollowUpModalOpen(false);
+      setFolNotes('');
+      setFolPromiseDate('');
+      setStatusMessage({
+        type: 'success',
+        text: `Phone follow-up saved for ${st.name} (${st.admissionNo}).`,
+      });
+    } catch (err: any) {
+      setFollowUpFeedback({
+        type: 'error',
+        text: err?.message || 'Could not save phone follow-up. Please try again.',
+      });
+    } finally {
+      setIsSavingFollowUp(false);
+    }
   };
 
   const handleSaveWarningLetterSubmit = async (e: React.FormEvent) => {
@@ -3985,40 +4008,64 @@ export const FeesView: React.FC<FeesViewProps> = ({
                 <form
                   onSubmit={async (e) => {
                     e.preventDefault();
-                    if (!onAddFollowUp) return;
-                    await onAddFollowUp({
-                      studentId: demandFollowUpStudent.id,
-                      date: isAdmin ? folDate : todayStr,
-                      callDate: isAdmin ? folDate : todayStr,
-                      studentName: demandFollowUpStudent.name,
-                      admissionNo: demandFollowUpStudent.admissionNo,
-                      contactPerson:
-                        folContactPerson ||
-                        demandFollowUpStudent.fatherName ||
-                        demandFollowUpStudent.parentName ||
-                        'Parent',
-                      contactedPerson:
-                        folContactPerson ||
-                        demandFollowUpStudent.fatherName ||
-                        demandFollowUpStudent.parentName ||
-                        'Parent',
-                      phone:
-                        folPhone ||
-                        demandFollowUpStudent.parentPhone ||
-                        demandFollowUpStudent.mobile ||
-                        '',
-                      overdueAmount: demandFollowUpStudent.balanceDue,
-                      promiseDate: folPromiseDate || undefined,
-                      promisedPayDate: folPromiseDate || undefined,
-                      outcome: folOutcome,
-                      callOutcome: folOutcome as any,
-                      notes: folNotes || 'Phone follow-up from Demand Slip screen',
-                      remarks: folNotes || 'Phone follow-up from Demand Slip screen',
-                      officerName: currentRole,
-                      recordedBy: currentRole,
-                    });
-                    setFolNotes('');
-                    setFolPromiseDate('');
+                    if (!onAddFollowUp || isSavingFollowUp) return;
+                    const trimmedNotes = folNotes.trim();
+                    if (!trimmedNotes) {
+                      setFollowUpFeedback({
+                        type: 'error',
+                        text: 'Please enter Parent Response / Conversation Remarks.',
+                      });
+                      return;
+                    }
+                    setIsSavingFollowUp(true);
+                    setFollowUpFeedback(null);
+                    try {
+                      await onAddFollowUp({
+                        studentId: demandFollowUpStudent.id,
+                        date: isAdmin ? folDate : todayStr,
+                        callDate: isAdmin ? folDate : todayStr,
+                        studentName: demandFollowUpStudent.name,
+                        admissionNo: demandFollowUpStudent.admissionNo,
+                        campus: getStudentCampus(demandFollowUpStudent, routes),
+                        contactPerson:
+                          folContactPerson.trim() ||
+                          demandFollowUpStudent.fatherName ||
+                          demandFollowUpStudent.parentName ||
+                          'Parent',
+                        contactedPerson:
+                          folContactPerson.trim() ||
+                          demandFollowUpStudent.fatherName ||
+                          demandFollowUpStudent.parentName ||
+                          'Parent',
+                        phone:
+                          folPhone ||
+                          demandFollowUpStudent.parentPhone ||
+                          demandFollowUpStudent.mobile ||
+                          '',
+                        overdueAmount: demandFollowUpStudent.balanceDue,
+                        promiseDate: folPromiseDate || undefined,
+                        promisedPayDate: folPromiseDate || undefined,
+                        outcome: folOutcome,
+                        callOutcome: folOutcome as any,
+                        notes: trimmedNotes,
+                        remarks: trimmedNotes,
+                        officerName: currentRole,
+                        recordedBy: currentRole,
+                      });
+                      setFolNotes('');
+                      setFolPromiseDate('');
+                      setFollowUpFeedback({
+                        type: 'success',
+                        text: 'Phone follow-up remark saved successfully.',
+                      });
+                    } catch (err: any) {
+                      setFollowUpFeedback({
+                        type: 'error',
+                        text: err?.message || 'Could not save phone follow-up remark. Please try again.',
+                      });
+                    } finally {
+                      setIsSavingFollowUp(false);
+                    }
                   }}
                   className="p-4 rounded-xl bg-indigo-50/50 border border-indigo-200 space-y-3"
                 >
@@ -4086,12 +4133,24 @@ export const FeesView: React.FC<FeesViewProps> = ({
                       className="w-full p-2 rounded-lg border border-slate-300 bg-white text-xs"
                     />
                   </div>
+                  {followUpFeedback && (
+                    <div
+                      className={`p-2.5 rounded-lg text-xs font-semibold ${
+                        followUpFeedback.type === 'success'
+                          ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                          : 'bg-rose-50 text-rose-800 border border-rose-200'
+                      }`}
+                    >
+                      {followUpFeedback.text}
+                    </div>
+                  )}
                   <div className="flex justify-end">
                     <button
                       type="submit"
-                      className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs cursor-pointer"
+                      disabled={isSavingFollowUp}
+                      className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white font-bold text-xs cursor-pointer"
                     >
-                      Save Phone Follow-up
+                      {isSavingFollowUp ? 'Saving...' : 'Save Phone Follow-up'}
                     </button>
                   </div>
                 </form>

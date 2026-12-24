@@ -1065,12 +1065,46 @@ export function App() {
 
   // --- Follow-Ups & Discipline Handlers ---
   const handleAddFeeFollowUp = async (data: Partial<FeeFollowUpRecord>) => {
-    await api.addFollowUp(data);
-    await loadAllData();
+    const saved = await api.addFollowUp(data);
+    if (saved && saved.id) {
+      setFeeFollowUps((prev) => [saved as any, ...prev.filter((f) => f.id !== saved.id)]);
+      patchCachedBootstrap((boot) => {
+        const prevFu = Array.isArray(boot.followUps) ? [...boot.followUps] : [];
+        boot.followUps = [saved, ...prevFu.filter((f: any) => f.id !== saved.id)];
+      });
+    }
+    try {
+      const liveList = await api.getFollowUps(true);
+      if (Array.isArray(liveList)) {
+        setFeeFollowUps(liveList as any);
+        patchCachedBootstrap((boot) => {
+          boot.followUps = liveList;
+        });
+      }
+    } catch {
+      // Saved record is already applied in local state
+    }
+    return saved;
   };
   const handleDeleteFeeFollowUp = async (id: string) => {
     await api.deleteFollowUp(id);
-    await loadAllData();
+    setFeeFollowUps((prev) => prev.filter((f) => f.id !== id));
+    patchCachedBootstrap((boot) => {
+      if (Array.isArray(boot.followUps)) {
+        boot.followUps = boot.followUps.filter((f: any) => f.id !== id);
+      }
+    });
+    try {
+      const liveList = await api.getFollowUps(true);
+      if (Array.isArray(liveList)) {
+        setFeeFollowUps(liveList as any);
+        patchCachedBootstrap((boot) => {
+          boot.followUps = liveList;
+        });
+      }
+    } catch {
+      // Deletion already applied in local state
+    }
   };
   const handleAddDisciplineRecord = async (data: Partial<DisciplineRecord>) => {
     await api.saveDisciplineRecord(data);
@@ -1801,41 +1835,91 @@ export function App() {
   const handleRecordReceipt = async (data: any) => {
     const res = await api.recordReceipt(data);
     if (res && res.id) {
-      setReceipts((prev) => (prev.some((r) => r.id === res.id) ? prev : [res, ...prev]));
+      setReceipts((prev) => {
+        const next = prev.some((r) => r.id === res.id) ? prev : [res, ...prev];
+        patchCachedBootstrap((boot) => {
+          boot.receipts = next;
+        });
+        return next;
+      });
       if (res.studentId && res.balanceDueAfter !== undefined) {
-        setStudents((prev) =>
-          prev.map((s) =>
+        setStudents((prev) => {
+          const next = prev.map((s) =>
             s.id === res.studentId ? { ...s, balanceDue: Number(res.balanceDueAfter) } : s
-          )
-        );
+          );
+          patchCachedBootstrap((boot) => {
+            boot.students = next;
+          });
+          return next;
+        });
       }
     }
-    await loadAllData();
+    await Promise.all([
+      refreshExpensesQuick(),
+      api.getInvoices().then((invs) => {
+        if (Array.isArray(invs)) {
+          setInvoices(invs);
+          patchCachedBootstrap((boot) => {
+            boot.invoices = invs;
+          });
+        }
+      }).catch(() => {}),
+    ]);
     return res;
   };
 
   const handleDeleteReceipt = async (receiptId: string, reason?: string) => {
-    // Optimistically remove receipt from UI list immediately so screen refreshes without delay
+    const prevReceipts = receipts;
     setReceipts((prev) => prev.filter((r) => r.id !== receiptId && r.receiptNo !== receiptId));
-    const res = await api.deleteReceipt(receiptId, reason, activeRole);
-    setReceipts((prev) => prev.filter((r) => r.id !== receiptId && r.receiptNo !== receiptId));
-    if (res && res.studentId && res.updatedBalanceDue !== undefined) {
-      setStudents((prev) =>
-        prev.map((s) =>
-          s.id === res.studentId ? { ...s, balanceDue: Number(res.updatedBalanceDue) } : s
-        )
-      );
+    try {
+      const res = await api.deleteReceipt(receiptId, reason, activeRole);
+      setReceipts((prev) => {
+        const next = prev.filter((r) => r.id !== receiptId && r.receiptNo !== receiptId);
+        patchCachedBootstrap((boot) => {
+          boot.receipts = next;
+        });
+        return next;
+      });
+      if (res && res.studentId && res.updatedBalanceDue !== undefined) {
+        setStudents((prev) => {
+          const next = prev.map((s) =>
+            s.id === res.studentId ? { ...s, balanceDue: Number(res.updatedBalanceDue) } : s
+          );
+          patchCachedBootstrap((boot) => {
+            boot.students = next;
+          });
+          return next;
+        });
+      }
+      await Promise.all([
+        refreshExpensesQuick(),
+        api.getInvoices().then((invs) => {
+          if (Array.isArray(invs)) {
+            setInvoices(invs);
+            patchCachedBootstrap((boot) => {
+              boot.invoices = invs;
+            });
+          }
+        }).catch(() => {}),
+      ]);
+      return res;
+    } catch (err) {
+      setReceipts(prevReceipts);
+      throw err;
     }
-    await loadAllData();
-    return res;
   };
 
   const handleIssueWarningLetter = async (data: Partial<WarningLetter>) => {
     const res = await api.issueWarningLetter(data);
     if (res && res.id) {
-      setWarningLetters((prev) => [res, ...prev.filter((w) => w.id !== res.id)]);
+      setWarningLetters((prev) => {
+        const next = [res, ...prev.filter((w) => w.id !== res.id)];
+        patchCachedBootstrap((boot) => {
+          boot.warningLetters = next;
+        });
+        return next;
+      });
     }
-    await loadAllData();
     return res;
   };
 
@@ -1843,12 +1927,14 @@ export function App() {
     const res = await api.issueWarningLettersBulk(entries);
     if (Array.isArray(res) && res.length > 0) {
       const newIds = new Set(res.map((w) => w.id));
-      setWarningLetters((prev) => [
-        ...res.slice().reverse(),
-        ...prev.filter((w) => !newIds.has(w.id)),
-      ]);
+      setWarningLetters((prev) => {
+        const next = [...res.slice().reverse(), ...prev.filter((w) => !newIds.has(w.id))];
+        patchCachedBootstrap((boot) => {
+          boot.warningLetters = next;
+        });
+        return next;
+      });
     }
-    await loadAllData();
     return res;
   };
 
@@ -1864,26 +1950,47 @@ export function App() {
   ) => {
     const res = await api.uploadWarningLetterAcknowledgement(id, payload);
     if (res && res.id) {
-      setWarningLetters((prev) =>
-        prev.map((w) => (w.id === res.id || w.id === id ? { ...w, ...res } : w))
-      );
+      setWarningLetters((prev) => {
+        const next = prev.map((w) => (w.id === res.id || w.id === id ? { ...w, ...res } : w));
+        patchCachedBootstrap((boot) => {
+          boot.warningLetters = next;
+        });
+        return next;
+      });
     }
-    await loadAllData();
     return res;
   };
 
   const handleDeleteWarningLetter = async (id: string) => {
+    const prevList = warningLetters;
     setWarningLetters((prev) => prev.filter((w) => w.id !== id));
-    const res = await api.deleteWarningLetter(id);
-    await loadAllData();
-    return res;
+    try {
+      const res = await api.deleteWarningLetter(id);
+      patchCachedBootstrap((boot) => {
+        if (Array.isArray(boot.warningLetters)) {
+          boot.warningLetters = boot.warningLetters.filter((w: WarningLetter) => w.id !== id);
+        }
+      });
+      return res;
+    } catch (err) {
+      setWarningLetters(prevList);
+      throw err;
+    }
   };
 
   const handleClearAllWarningLetters = async () => {
+    const prevList = warningLetters;
     setWarningLetters([]);
-    const res = await api.clearAllWarningLetters();
-    await loadAllData();
-    return res;
+    try {
+      const res = await api.clearAllWarningLetters();
+      patchCachedBootstrap((boot) => {
+        boot.warningLetters = [];
+      });
+      return res;
+    } catch (err) {
+      setWarningLetters(prevList);
+      throw err;
+    }
   };
 
   const handleEvaluateSuspensions = async (threshold: number) => {
@@ -1900,12 +2007,12 @@ export function App() {
     requiresApproval?: boolean;
   }) => {
     const saved = await api.saveExpenseHead(data);
-    await loadAllData();
+    await refreshExpensesQuick();
     return saved;
   };
   const handleDeleteExpenseHead = async (id: string) => {
     await api.deleteExpenseHead(id);
-    await loadAllData();
+    await refreshExpensesQuick();
   };
   const handleAddExpense = async (data: Omit<ExpenseRecord, 'id' | 'expenseNo'>) => {
     const saved = await api.addExpense(data);
@@ -1967,7 +2074,7 @@ export function App() {
       ];
       return boot;
     });
-    await loadAllData();
+    await refreshExpensesQuick();
     return saved;
   };
   const handleDeleteIncomeHead = async (id: string) => {
@@ -1979,7 +2086,7 @@ export function App() {
       }
       return boot;
     });
-    await loadAllData();
+    await refreshExpensesQuick();
   };
   const handleAddOtherIncome = async (data: Omit<IncomeRecord, 'id' | 'incomeNo'>) => {
     const saved = await api.addIncome(data);
@@ -1989,7 +2096,7 @@ export function App() {
       boot.otherIncomes = [saved, ...prevI.filter((i: IncomeRecord) => i.id !== saved.id)];
       return boot;
     });
-    await loadAllData();
+    await refreshExpensesQuick();
     return saved;
   };
   const handleDeleteOtherIncome = async (id: string, reason?: string) => {
@@ -2001,12 +2108,12 @@ export function App() {
       }
       return boot;
     });
-    await loadAllData();
+    await refreshExpensesQuick();
   };
 
   const handleRecordOdometer = async (data: Omit<OdometerLog, 'id'>) => {
     await api.recordOdometer(data);
-    await loadAllData();
+    await refreshExpensesQuick();
   };
   const handleSettleFuelAdvance = async (data: any) => {
     await api.settleFuelAdvance(data);
@@ -2035,7 +2142,7 @@ export function App() {
   // --- Accounts & Vouchers Handlers ---
   const handleCreateVoucher = async (data: any) => {
     await api.postVoucher(data);
-    await loadAllData();
+    await refreshExpensesQuick();
   };
 
   const applyContraVoucherResponse = async (res: { voucher: JournalVoucher; accounts?: AccountHead[] }) => {
@@ -2053,7 +2160,7 @@ export function App() {
         return boot;
       });
     }
-    await loadAllData();
+    await refreshExpensesQuick();
     return res;
   };
 
@@ -2120,7 +2227,7 @@ export function App() {
       }
       return boot;
     });
-    await loadAllData();
+    await refreshExpensesQuick();
   };
 
   // Computed counts for sidebar & dashboard

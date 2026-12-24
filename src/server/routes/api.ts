@@ -103,7 +103,16 @@ apiRouter.use(async (req: Request, res: Response, next) => {
       req.path.startsWith('/accounts') ||
       req.path.startsWith('/odometer');
 
-    if (isFinanceOrLogbookRoute) {
+    if (req.path.startsWith('/follow-ups')) {
+      const forceFresh = req.query.fresh === '1' || req.method !== 'GET';
+      await sheetsDb.hydrateFollowUpsFromGoogleSheets(forceFresh);
+    } else if (req.path.startsWith('/receipts')) {
+      const forceFresh = req.query.fresh === '1' || req.method !== 'GET';
+      await sheetsDb.hydrateReceiptsContextFromGoogleSheets(forceFresh);
+    } else if (req.path.startsWith('/warning-letters')) {
+      const forceFresh = req.query.fresh === '1' || req.method !== 'GET';
+      await sheetsDb.hydrateWarningLettersFromGoogleSheets(forceFresh);
+    } else if (isFinanceOrLogbookRoute) {
       const forceFresh = req.query.fresh === '1' || req.method !== 'GET';
       await sheetsDb.hydrateFinanceTabsFromGoogleSheets(forceFresh, false);
     } else {
@@ -131,8 +140,13 @@ apiRouter.get('/attachments/receipt/:id', async (req: Request, res: Response) =>
   sendDataUrlAttachment(res, raw);
 });
 
-apiRouter.get('/attachments/warning-letter/:id', (req: Request, res: Response) => {
-  sendDataUrlAttachment(res, sheetsDb.getWarningLetterAttachmentRaw(req.params.id));
+apiRouter.get('/attachments/warning-letter/:id', async (req: Request, res: Response) => {
+  let raw = sheetsDb.getWarningLetterAttachmentRaw(req.params.id);
+  if (!raw || !raw.startsWith('data:')) {
+    await sheetsDb.hydrateSingleAttachmentTab('Warning_Letters');
+    raw = sheetsDb.getWarningLetterAttachmentRaw(req.params.id);
+  }
+  sendDataUrlAttachment(res, raw);
 });
 
 apiRouter.get('/attachments/logbook/:id/:slot', async (req: Request, res: Response) => {

@@ -222,10 +222,16 @@ export class SheetsDatabaseManager {
   private initPromise: Promise<void> = Promise.resolve();
   private lastHydratedAt = 0;
   private lastFinanceHydratedAt = 0;
+  private lastFollowUpsHydratedAt = 0;
+  private lastReceiptsHydratedAt = 0;
+  private lastWarningLettersHydratedAt = 0;
   private lastLocalWriteAt = 0;
   private hasHydratedFromSheets = false;
   private hydratingPromise: Promise<void> | null = null;
   private financeHydratingPromise: Promise<void> | null = null;
+  private followUpsHydratingPromise: Promise<void> | null = null;
+  private receiptsHydratingPromise: Promise<void> | null = null;
+  private warningLettersHydratingPromise: Promise<void> | null = null;
   private lastStatusCheckedAt = 0;
   private lastConnectedState = false;
   private lastMaintenanceRunAt = 0;
@@ -2237,7 +2243,7 @@ export class SheetsDatabaseManager {
   }
 
   public async hydrateSingleAttachmentTab(
-    tab: 'Expenses_Fuel_Ledger' | 'Fee_Receipts' | 'Daily_Log_Book_24H'
+    tab: 'Expenses_Fuel_Ledger' | 'Fee_Receipts' | 'Daily_Log_Book_24H' | 'Warning_Letters'
   ): Promise<void> {
     await this.initPromise;
     if (!this.isGoogleConfigured || !this.sheetsClient || !this.sheetId) return;
@@ -2247,6 +2253,8 @@ export class SheetsDatabaseManager {
           ? 'Expenses_Fuel_Ledger!A1:R'
           : tab === 'Fee_Receipts'
           ? 'Fee_Receipts!A1:T'
+          : tab === 'Warning_Letters'
+          ? 'Warning_Letters!A1:T'
           : 'Daily_Log_Book_24H!A1:Y';
       const res = await this.sheetsClient.spreadsheets.values.get({
         spreadsheetId: this.sheetId,
@@ -2274,6 +2282,16 @@ export class SheetsDatabaseManager {
         }
         const remote = this.parseReceiptsFromSheet(rows, prevMap);
         this.receipts = this.mergeReceiptsSafely(remote, this.receipts, true);
+      } else if (tab === 'Warning_Letters') {
+        const prevMap = new Map<string, string>();
+        for (const wl of this.warningLetters) {
+          if (wl.acknowledgementSlip && wl.acknowledgementSlip.startsWith('data:')) {
+            prevMap.set(wl.id, wl.acknowledgementSlip);
+            if (wl.letterNo) prevMap.set(wl.letterNo, wl.acknowledgementSlip);
+          }
+        }
+        const remote = this.parseWarningLettersFromSheet(rows, prevMap);
+        this.warningLetters = this.unionPermanentRecords(this.warningLetters, remote);
       } else if (tab === 'Daily_Log_Book_24H') {
         const prevPhotoMap = this.buildOdometerPhotoMap(this.odometerLogs);
         const remote = this.parseOdometerLogsFromSheet(rows, prevPhotoMap);
@@ -2283,6 +2301,216 @@ export class SheetsDatabaseManager {
     } catch {
       // non-fatal
     }
+  }
+
+  public async hydrateReceiptsContextFromGoogleSheets(force = false): Promise<void> {
+    await this.initPromise;
+    await this.writeQueue;
+    if (!this.isGoogleConfigured || !this.sheetsClient || !this.sheetId) return;
+    const isCold = !this.hasHydratedFromSheets && this.lastReceiptsHydratedAt === 0;
+    const hasActiveLocalSync =
+      this.pendingRemoteSync ||
+      this.isFlushingRemoteSync ||
+      this.directRemoteFlushCount > 0 ||
+      this.queueCount > 0 ||
+      (this.lastLocalWriteAt > 0 && Date.now() - this.lastLocalWriteAt < 1200);
+    if (hasActiveLocalSync && !isCold) return;
+
+    const latestAt = Math.max(this.lastHydratedAt, this.lastReceiptsHydratedAt);
+    const minInterval = force ? 800 : 3000;
+    if (!isCold && latestAt > 0 && Date.now() - latestAt < minInterval) return;
+    if (this.receiptsHydratingPromise) return this.receiptsHydratingPromise;
+
+    const RANGES = [
+      { tab: 'School_Masters', range: 'School_Masters!A1:Z' },
+      { tab: 'Members_Transport', range: 'Members_Transport!A1:Z' },
+      { tab: 'Fee_Invoices', range: 'Fee_Invoices!A1:Z' },
+      { tab: 'Fee_Receipts', range: 'Fee_Receipts!A1:O' },
+      { tab: 'Chart_Of_Accounts', range: 'Chart_Of_Accounts!A1:Z' },
+    ];
+
+    this.receiptsHydratingPromise = (async () => {
+      try {
+        const batchRes = await this.sheetsClient.spreadsheets.values.batchGet({
+          spreadsheetId: this.sheetId,
+          ranges: RANGES.map(t => t.range),
+        });
+        const valueRanges: any[] = batchRes.data?.valueRanges || [];
+        const tabMap = new Map<string, any[][]>();
+        RANGES.forEach((t, idx) => tabMap.set(t.tab, valueRanges[idx]?.values || []));
+
+        const schoolMastersRows = tabMap.get('School_Masters');
+        if (schoolMastersRows && schoolMastersRows.length >= 2) {
+          const cfgRow = schoolMastersRows.find(
+            r => Array.isArray(r) && String(r[0] || '').trim() === 'Config_JSON'
+          );
+          if (cfgRow && typeof cfgRow[1] === 'string' && cfgRow[1].trim().startsWith('{')) {
+            try {
+              const parsedCfg = JSON.parse(cfgRow[1]);
+              if (parsedCfg && typeof parsedCfg === 'object') {
+                this.config = { ...this.config, ...parsedCfg };
+              }
+            } catch {
+              // ignore malformed JSON
+            }
+          }
+          const deletedIdsRow = schoolMastersRows.find(
+            r => Array.isArray(r) && String(r[0] || '').trim() === 'DeletedIds_JSON'
+          );
+          if (deletedIdsRow && typeof deletedIdsRow[1] === 'string' && deletedIdsRow[1].trim().startsWith('[')) {
+            try {
+              const parsedDel = JSON.parse(deletedIdsRow[1]);
+              if (Array.isArray(parsedDel)) {
+                parsedDel.forEach((id: any) => {
+                  const s = String(id || '').trim();
+                  if (s && !/^(EXP|INC|REC)-\d{4}-\d+$/i.test(s) && !/^JV-(EXP|INC|REC)-\d{4}-\d+$/i.test(s)) {
+                    this.explicitlyDeletedIds.add(s);
+                  }
+                });
+              }
+            } catch {
+              // ignore
+            }
+          }
+        }
+
+        const keepRecentLocal =
+          this.lastLocalWriteAt > 0 && Date.now() - this.lastLocalWriteAt < 10000;
+
+        if ((tabMap.get('Members_Transport') || []).length >= 1) {
+          this.students = this.parseRowsFromSheet<StudentMember>(tabMap.get('Members_Transport'), true);
+        }
+        if ((tabMap.get('Fee_Invoices') || []).length >= 1) {
+          const remoteInvoices = this.parseInvoicesFromSheet(tabMap.get('Fee_Invoices'));
+          this.invoices = keepRecentLocal
+            ? this.unionPermanentRecords(this.invoices, remoteInvoices, inv => inv.idempotencyKey)
+            : remoteInvoices.filter(inv => !this.explicitlyDeletedIds.has(inv.id));
+        }
+        if ((tabMap.get('Fee_Receipts') || []).length >= 1) {
+          const prevAttachmentMap = new Map<string, string>();
+          for (const oldRec of this.receipts) {
+            if (oldRec.upiScreenshot && oldRec.upiScreenshot.startsWith('data:')) {
+              prevAttachmentMap.set(oldRec.id, oldRec.upiScreenshot);
+              if (oldRec.receiptNo) prevAttachmentMap.set(oldRec.receiptNo, oldRec.upiScreenshot);
+            }
+          }
+          const parsedReceipts = this.parseReceiptsFromSheet(tabMap.get('Fee_Receipts') || [], prevAttachmentMap);
+          this.receipts = keepRecentLocal
+            ? this.mergeReceiptsSafely(parsedReceipts, this.receipts, true)
+            : parsedReceipts.filter(
+                r =>
+                  !this.explicitlyDeletedIds.has(r.id) &&
+                  (!/^rec-row-/i.test(String(r.id || '')) || !this.explicitlyDeletedIds.has(r.receiptNo))
+              );
+        }
+        if ((tabMap.get('Chart_Of_Accounts') || []).length >= 1) {
+          const acc = this.parseRowsFromSheet<AccountHead>(tabMap.get('Chart_Of_Accounts'), true);
+          if (acc.length > 0) this.accounts = acc;
+        }
+        this.lastReceiptsHydratedAt = Date.now();
+        this.saveLocalSnapshot();
+      } catch {
+        // non-fatal: keep in-memory state
+      }
+    })().finally(() => {
+      this.receiptsHydratingPromise = null;
+    });
+
+    return this.receiptsHydratingPromise;
+  }
+
+  public async hydrateWarningLettersFromGoogleSheets(force = false): Promise<void> {
+    await this.initPromise;
+    await this.writeQueue;
+    if (!this.isGoogleConfigured || !this.sheetsClient || !this.sheetId) return;
+    const isCold = !this.hasHydratedFromSheets && this.lastWarningLettersHydratedAt === 0;
+    const latestAt = Math.max(this.lastHydratedAt, this.lastWarningLettersHydratedAt);
+    const minInterval = force ? 800 : 3000;
+    if (!isCold && latestAt > 0 && Date.now() - latestAt < minInterval) return;
+    if (this.warningLettersHydratingPromise) return this.warningLettersHydratingPromise;
+
+    const RANGES = [
+      { tab: 'Members_Transport', range: 'Members_Transport!A1:Z' },
+      { tab: 'Warning_Letters', range: 'Warning_Letters!A1:O' },
+    ];
+
+    this.warningLettersHydratingPromise = (async () => {
+      try {
+        const batchRes = await this.sheetsClient.spreadsheets.values.batchGet({
+          spreadsheetId: this.sheetId,
+          ranges: RANGES.map(t => t.range),
+        });
+        const valueRanges: any[] = batchRes.data?.valueRanges || [];
+        const tabMap = new Map<string, any[][]>();
+        RANGES.forEach((t, idx) => tabMap.set(t.tab, valueRanges[idx]?.values || []));
+
+        if ((tabMap.get('Members_Transport') || []).length >= 1) {
+          this.students = this.parseRowsFromSheet<StudentMember>(tabMap.get('Members_Transport'), true);
+        }
+        if ((tabMap.get('Warning_Letters') || []).length >= 1) {
+          const prevWlAttMap = new Map<string, string>();
+          for (const oldWl of this.warningLetters) {
+            if (oldWl.acknowledgementSlip && oldWl.acknowledgementSlip.startsWith('data:')) {
+              prevWlAttMap.set(oldWl.id, oldWl.acknowledgementSlip);
+              if (oldWl.letterNo) prevWlAttMap.set(oldWl.letterNo, oldWl.acknowledgementSlip);
+            }
+          }
+          const remote = this.parseWarningLettersFromSheet(tabMap.get('Warning_Letters'), prevWlAttMap);
+          const keepRecentLocal =
+            this.lastLocalWriteAt > 0 && Date.now() - this.lastLocalWriteAt < 10000;
+          this.warningLetters = keepRecentLocal
+            ? this.unionPermanentRecords(this.warningLetters, remote)
+            : remote.filter(wl => !this.explicitlyDeletedIds.has(wl.id));
+        }
+        this.lastWarningLettersHydratedAt = Date.now();
+        this.saveLocalSnapshot();
+      } catch {
+        // non-fatal: keep in-memory state
+      }
+    })().finally(() => {
+      this.warningLettersHydratingPromise = null;
+    });
+
+    return this.warningLettersHydratingPromise;
+  }
+
+  public async hydrateFollowUpsFromGoogleSheets(force = false): Promise<void> {
+    await this.initPromise;
+    await this.writeQueue;
+    if (!this.isGoogleConfigured || !this.sheetsClient || !this.sheetId) return;
+    const isCold = !this.hasHydratedFromSheets && this.lastFollowUpsHydratedAt === 0;
+    const latestAt = Math.max(this.lastHydratedAt, this.lastFollowUpsHydratedAt);
+    const minInterval = force ? 800 : 3000;
+    if (!isCold && latestAt > 0 && Date.now() - latestAt < minInterval) return;
+    if (this.followUpsHydratingPromise) return this.followUpsHydratingPromise;
+
+    this.followUpsHydratingPromise = (async () => {
+      try {
+        const res = await this.sheetsClient.spreadsheets.values.get({
+          spreadsheetId: this.sheetId,
+          range: 'Fee_FollowUps!A1:L',
+        });
+        const rows = res.data?.values || [];
+        if (rows.length >= 1) {
+          const remote = this.parseRowsFromSheet<FollowUpRecord>(rows, true).filter(
+            f => !this.explicitlyDeletedIds.has(f.id)
+          );
+          const keepRecentLocal =
+            this.lastLocalWriteAt > 0 && Date.now() - this.lastLocalWriteAt < 10000;
+          this.followUps = keepRecentLocal
+            ? this.unionPermanentRecords(this.followUps, remote)
+            : remote;
+        }
+        this.lastFollowUpsHydratedAt = Date.now();
+        this.saveLocalSnapshot();
+      } catch {
+        // non-fatal: keep in-memory state
+      }
+    })().finally(() => {
+      this.followUpsHydratingPromise = null;
+    });
+
+    return this.followUpsHydratingPromise;
   }
 
   public getFinanceLiveSnapshot() {
@@ -2758,7 +2986,8 @@ export class SheetsDatabaseManager {
 
   private async internalSyncToGoogleSheets(
     waitForRemote = false,
-    onlyTabs?: string[]
+    onlyTabs?: string[],
+    includeHeavyArchivalTabs = false
   ): Promise<{ success: boolean; message: string }> {
     this.rebuildScheduledServices();
     this.saveLocalSnapshot();
@@ -2778,20 +3007,9 @@ export class SheetsDatabaseManager {
       };
     }
 
-    if (!waitForRemote) {
-      try {
-        return await this.flushToGoogleSheetsRemote(onlyTabs);
-      } catch (err: any) {
-        this.lastError = err?.message || String(err);
-        console.error('Non-fatal Google Sheets Sync Error:', this.lastError);
-        return {
-          success: false,
-          message: this.lastError || 'Saved locally; Google Sheets sync will retry.',
-        };
-      }
-    }
-
-    return this.flushToGoogleSheetsRemote(onlyTabs);
+    // On Vercel (stateless serverless), ALWAYS wait for real Google Sheets confirmation and throw on failure
+    // so the UI NEVER shows "Saved" unless Google Sheets actually persisted the data.
+    return this.flushToGoogleSheetsRemote(onlyTabs, includeHeavyArchivalTabs);
   }
 
   private formatOdometerSheetRow(o: OdometerLog, includePhotos = true): any[] {
@@ -2877,6 +3095,132 @@ export class SheetsDatabaseManager {
       v.createdBy,
       v.narration,
       stripLargeBase64ForSheetCell(v),
+    ];
+  }
+
+  private formatFollowUpSheetRow(f: FollowUpRecord): any[] {
+    return [
+      f.id,
+      f.date || f.callDate || '',
+      f.admissionNo || '',
+      f.studentName || f.memberName || '',
+      f.contactPerson || f.contactedPerson || f.personTalkedTo || '',
+      f.phone || '',
+      f.overdueAmount ?? 0,
+      f.promiseDate || f.promisedPayDate || f.promisedDate || '',
+      f.outcome || f.callOutcome || f.status || '',
+      f.notes || f.remarks || f.responseReceived || '',
+      f.officerName || f.recordedBy || '',
+      stripLargeBase64ForSheetCell(f),
+    ];
+  }
+
+  private formatReceiptSheetRow(rec: FeeReceipt, includePhoto = true): any[] {
+    const rawAtt =
+      typeof rec.upiScreenshot === 'string' && rec.upiScreenshot.startsWith('data:')
+        ? rec.upiScreenshot
+        : '';
+    const isPlaceholderAtt = rec.upiScreenshot === '[ATTACHMENT_STORED]';
+    const needsChunks = rawAtt.length > 20000 && rawAtt.length <= 220000;
+    const stripAtt = needsChunks || (!includePhoto && (isPlaceholderAtt || rawAtt.length > 20000));
+    const baseRow: any[] = [
+      rec.id,
+      rec.receiptNo,
+      rec.date,
+      rec.admissionNo,
+      rec.studentName,
+      rec.amount,
+      rec.discountAmount || 0,
+      rec.lateFine || 0,
+      rec.balanceDueBefore ?? 0,
+      rec.balanceDueAfter ?? 0,
+      rec.paymentMode,
+      rec.referenceNo || '',
+      rec.receivedBy,
+      rec.remarks || '',
+      stripLargeBase64ForSheetCell(rec, stripAtt ? ['upiScreenshot'] : []),
+    ];
+    if (!includePhoto) return baseRow;
+    return [
+      ...baseRow,
+      needsChunks ? rawAtt.slice(0, 44000) : '',
+      needsChunks ? rawAtt.slice(44000, 88000) : '',
+      needsChunks ? rawAtt.slice(88000, 132000) : '',
+      needsChunks ? rawAtt.slice(132000, 176000) : '',
+      needsChunks ? rawAtt.slice(176000, 220000) : '',
+    ];
+  }
+
+  private formatWarningLetterSheetRow(wl: WarningLetter, includePhoto = true): any[] {
+    const rawAtt =
+      typeof wl.acknowledgementSlip === 'string' && wl.acknowledgementSlip.startsWith('data:')
+        ? wl.acknowledgementSlip
+        : '';
+    const isPlaceholderAtt = wl.acknowledgementSlip === '[ATTACHMENT_STORED]';
+    const needsChunks = rawAtt.length > 20000 && rawAtt.length <= 220000;
+    const stripAtt =
+      needsChunks || (!includePhoto && (isPlaceholderAtt || rawAtt.length > 20000));
+    const baseRow: any[] = [
+      wl.id,
+      wl.letterNo,
+      wl.issueDate || wl.date,
+      wl.admissionNo,
+      wl.studentName,
+      wl.parentName || wl.fatherName || '',
+      wl.overdueAmount,
+      wl.deadlineDate,
+      wl.warningLevel,
+      wl.issuedBy,
+      stripLargeBase64ForSheetCell(wl, stripAtt ? ['acknowledgementSlip'] : []),
+    ];
+    if (!includePhoto) return baseRow;
+    return [
+      ...baseRow,
+      needsChunks ? rawAtt.slice(0, 44000) : '',
+      needsChunks ? rawAtt.slice(44000, 88000) : '',
+      needsChunks ? rawAtt.slice(88000, 132000) : '',
+      needsChunks ? rawAtt.slice(132000, 176000) : '',
+      needsChunks ? rawAtt.slice(176000, 220000) : '',
+    ];
+  }
+
+  private formatTripSheetRow(t: DailyTrip): any[] {
+    return [
+      t.id,
+      t.date,
+      t.campus,
+      t.routeName,
+      t.vehicleNumber,
+      t.driverName,
+      t.helperName || '',
+      t.tripNumber,
+      t.status,
+      t.rosterCount || 0,
+      t.presentCount || 0,
+      t.absentCount || 0,
+      t.inTime || '',
+      t.inStrength ?? '',
+      t.outTime || '',
+      t.outStrength ?? '',
+      t.verifiedBy || '',
+      t.notes || '',
+      stripLargeBase64ForSheetCell(t),
+    ];
+  }
+
+  private formatAttendanceSheetRow(a: TripAttendanceRecord): any[] {
+    return [
+      a.id,
+      a.date,
+      a.tripId,
+      a.admissionNo,
+      a.studentName,
+      a.classSection,
+      a.stopName,
+      a.driverStatus,
+      a.assistantStatus,
+      a.reconciliationStatus,
+      stripLargeBase64ForSheetCell(a),
     ];
   }
 
@@ -3001,6 +3345,97 @@ export class SheetsDatabaseManager {
     });
   }
 
+  private async appendMultipleRowsToSheet(
+    tabName: string,
+    endCol: string,
+    rowValuesList: any[][]
+  ): Promise<void> {
+    if (!this.isGoogleConfigured || !this.sheetsClient || !this.sheetId || rowValuesList.length === 0) return;
+    let lastErr: any = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        if (attempt > 0) await new Promise(r => setTimeout(r, attempt * 450));
+        await this.sheetsClient.spreadsheets.values.append({
+          spreadsheetId: this.sheetId,
+          range: `${tabName}!A1:${endCol}1`,
+          valueInputOption: 'RAW',
+          insertDataOption: 'INSERT_ROWS',
+          requestBody: {
+            values: rowValuesList,
+          },
+        });
+        return;
+      } catch (err: any) {
+        lastErr = err;
+      }
+    }
+    throw lastErr;
+  }
+
+  private async upsertMultipleRowsInSheet(
+    tabName: string,
+    endCol: string,
+    items: Array<{ id: string; values: any[] }>
+  ): Promise<void> {
+    if (!this.isGoogleConfigured || !this.sheetsClient || !this.sheetId || items.length === 0) return;
+    const resp = await this.sheetsClient.spreadsheets.values.get({
+      spreadsheetId: this.sheetId,
+      range: `${tabName}!A:A`,
+    });
+    const colARows: any[][] = resp.data.values || [];
+    const idToRow = new Map<string, number>();
+    for (let i = 1; i < colARows.length; i++) {
+      const id = String(colARows[i]?.[0] || '').trim();
+      if (id && !idToRow.has(id)) {
+        idToRow.set(id, i + 1);
+      }
+    }
+
+    const updateRanges: { range: string; values: any[][] }[] = [];
+    const appendRows: any[][] = [];
+    for (const item of items) {
+      const cleanId = String(item.id || '').trim();
+      const rowNum = idToRow.get(cleanId);
+      if (rowNum) {
+        updateRanges.push({
+          range: `${tabName}!A${rowNum}:${endCol}${rowNum}`,
+          values: [item.values],
+        });
+      } else {
+        appendRows.push(item.values);
+      }
+    }
+
+    const ops: Promise<any>[] = [];
+    if (updateRanges.length > 0) {
+      ops.push(
+        (async () => {
+          let lastErr: any = null;
+          for (let attempt = 0; attempt < 3; attempt++) {
+            try {
+              if (attempt > 0) await new Promise(r => setTimeout(r, attempt * 450));
+              await this.sheetsClient.spreadsheets.values.batchUpdate({
+                spreadsheetId: this.sheetId,
+                requestBody: {
+                  valueInputOption: 'RAW',
+                  data: updateRanges,
+                },
+              });
+              return;
+            } catch (err: any) {
+              lastErr = err;
+            }
+          }
+          throw lastErr;
+        })()
+      );
+    }
+    if (appendRows.length > 0) {
+      ops.push(this.appendMultipleRowsToSheet(tabName, endCol, appendRows));
+    }
+    await Promise.all(ops);
+  }
+
   private async updateSchoolMastersAuditRows(): Promise<void> {
     if (!this.isGoogleConfigured || !this.sheetsClient || !this.sheetId) return;
     const deletedJson = JSON.stringify(Array.from(this.explicitlyDeletedIds).slice(-600));
@@ -3011,15 +3446,8 @@ export class SheetsDatabaseManager {
     ]);
   }
 
-  private async syncTabsWithBoundedTimeout(onlyTabs: string[], maxWaitMs = 9500): Promise<void> {
-    try {
-      await Promise.race([
-        this.internalSyncToGoogleSheets(Boolean(process.env.VERCEL), onlyTabs).catch(() => undefined),
-        new Promise<void>(resolve => setTimeout(resolve, maxWaitMs)),
-      ]);
-    } catch {
-      // Non-fatal: local snapshot is already saved
-    }
+  private async syncTabsWithBoundedTimeout(onlyTabs: string[]): Promise<void> {
+    await this.internalSyncToGoogleSheets(true, onlyTabs);
   }
 
   private scheduleBackgroundGoogleSheetsFlush(onlyTabs?: string[]) {
@@ -3060,7 +3488,18 @@ export class SheetsDatabaseManager {
     }
   }
 
-  private async mergeRemotePermanentTabsBeforeFlush(onlyTabs?: string[]): Promise<void> {
+  private static readonly HEAVY_ARCHIVAL_TABS = new Set([
+    'Daily_Log_Book_24H',
+    'Trip_Attendance',
+    'Expenses_Fuel_Ledger',
+    'Fee_Receipts',
+    'Warning_Letters',
+  ]);
+
+  private async mergeRemotePermanentTabsBeforeFlush(
+    onlyTabs?: string[],
+    includeHeavyArchivalTabs = false
+  ): Promise<void> {
     if (!this.isGoogleConfigured || !this.sheetsClient || !this.sheetId) return;
     const permanentTabs = [
       'Fee_Receipts',
@@ -3079,7 +3518,9 @@ export class SheetsDatabaseManager {
     const tabsToCheck =
       onlyTabs && onlyTabs.length > 0
         ? permanentTabs.filter(t => onlyTabs.includes(t))
-        : permanentTabs;
+        : includeHeavyArchivalTabs
+        ? permanentTabs
+        : permanentTabs.filter(t => !SheetsDatabaseManager.HEAVY_ARCHIVAL_TABS.has(t));
     if (tabsToCheck.length === 0) return;
 
     try {
@@ -3220,7 +3661,8 @@ export class SheetsDatabaseManager {
   }
 
   private async flushToGoogleSheetsRemote(
-    onlyTabs?: string[]
+    onlyTabs?: string[],
+    includeHeavyArchivalTabs = false
   ): Promise<{ success: boolean; message: string }> {
     if (!this.isGoogleConfigured || !this.sheetsClient || !this.sheetId) {
       return { success: false, message: 'Google Sheets credentials are not configured.' };
@@ -3239,19 +3681,46 @@ export class SheetsDatabaseManager {
         'Chart_Of_Accounts',
         'Journal_Vouchers',
       ]);
+      const RECEIPTS_HYDRATED_TABS = new Set([
+        'Members_Transport',
+        'Fee_Invoices',
+        'Fee_Receipts',
+        'Chart_Of_Accounts',
+        'School_Masters',
+      ]);
+      const WARNING_LETTERS_HYDRATED_TABS = new Set([
+        'Warning_Letters',
+        'Members_Transport',
+        'School_Masters',
+      ]);
       const coveredByFinanceHydration =
         this.lastFinanceHydratedAt > 0 &&
         Array.isArray(onlyTabs) &&
         onlyTabs.length > 0 &&
         onlyTabs.every(t => FINANCE_HYDRATED_TABS.has(t));
+      const coveredByReceiptsHydration =
+        this.lastReceiptsHydratedAt > 0 &&
+        Array.isArray(onlyTabs) &&
+        onlyTabs.length > 0 &&
+        onlyTabs.every(t => RECEIPTS_HYDRATED_TABS.has(t));
+      const coveredByWarningLettersHydration =
+        this.lastWarningLettersHydratedAt > 0 &&
+        Array.isArray(onlyTabs) &&
+        onlyTabs.length > 0 &&
+        onlyTabs.every(t => WARNING_LETTERS_HYDRATED_TABS.has(t));
 
       // Never allow an unhydrated container to overwrite Google Sheets with local/seed data
-      if (!this.hasHydratedFromSheets && !coveredByFinanceHydration) {
+      if (
+        !this.hasHydratedFromSheets &&
+        !coveredByFinanceHydration &&
+        !coveredByReceiptsHydration &&
+        !coveredByWarningLettersHydration
+      ) {
         await this.hydrateFromGoogleSheets(true);
       }
 
       // Union any remote permanent ledger rows written by other devices/containers before overwriting tabs
-      await this.mergeRemotePermanentTabsBeforeFlush(onlyTabs);
+      await this.mergeRemotePermanentTabsBeforeFlush(onlyTabs, includeHeavyArchivalTabs);
       const dataPayload = [
         {
           range: 'School_Masters!A1',
@@ -3560,46 +4029,14 @@ export class SheetsDatabaseManager {
               'Trip Number', 'Status', 'Roster Count', 'Present Count', 'Absent Count',
               'In Time', 'In Strength', 'Out Time', 'Out Strength', 'Verified By', 'Notes', '_JSON'
             ],
-            ...this.trips.map(t => [
-              t.id,
-              t.date,
-              t.campus,
-              t.routeName,
-              t.vehicleNumber,
-              t.driverName,
-              t.helperName || '',
-              t.tripNumber,
-              t.status,
-              t.rosterCount || 0,
-              t.presentCount || 0,
-              t.absentCount || 0,
-              t.inTime || '',
-              t.inStrength ?? '',
-              t.outTime || '',
-              t.outStrength ?? '',
-              t.verifiedBy || '',
-              t.notes || '',
-              stripLargeBase64ForSheetCell(t),
-            ]),
+            ...this.trips.map(t => this.formatTripSheetRow(t)),
           ],
         },
         {
           range: 'Trip_Attendance!A1',
           values: [
             ['Attendance ID', 'Date', 'Trip ID', 'Admission No', 'Member Name', 'Class & Sec', 'Stop Name', 'Driver Status', 'Assistant Status', 'Reconciliation Status', '_JSON'],
-            ...this.attendance.map(a => [
-              a.id,
-              a.date,
-              a.tripId,
-              a.admissionNo,
-              a.studentName,
-              a.classSection,
-              a.stopName,
-              a.driverStatus,
-              a.assistantStatus,
-              a.reconciliationStatus,
-              stripLargeBase64ForSheetCell(a),
-            ]),
+            ...this.attendance.map(a => this.formatAttendanceSheetRow(a)),
           ],
         },
         {
@@ -3744,56 +4181,14 @@ export class SheetsDatabaseManager {
               'Balance After (INR)', 'Payment Mode', 'Reference / UTR', 'Received By',
               'Remarks', '_JSON', '_ATT_1', '_ATT_2', '_ATT_3', '_ATT_4', '_ATT_5'
             ],
-            ...this.receipts.map(rec => {
-              const rawAtt =
-                typeof rec.upiScreenshot === 'string' && rec.upiScreenshot.startsWith('data:')
-                  ? rec.upiScreenshot
-                  : '';
-              // Store screenshots > 20,000 chars across _ATT_1.._ATT_5 (up to 220 KB) and strip from _JSON so _JSON never overflows 50k cell limit
-              const needsChunks = rawAtt.length > 20000 && rawAtt.length <= 220000;
-              return [
-                rec.id,
-                rec.receiptNo,
-                rec.date,
-                rec.admissionNo,
-                rec.studentName,
-                rec.amount,
-                rec.discountAmount || 0,
-                rec.lateFine || 0,
-                rec.balanceDueBefore ?? 0,
-                rec.balanceDueAfter ?? 0,
-                rec.paymentMode,
-                rec.referenceNo || '',
-                rec.receivedBy,
-                rec.remarks || '',
-                stripLargeBase64ForSheetCell(rec, needsChunks ? ['upiScreenshot'] : []),
-                needsChunks ? rawAtt.slice(0, 44000) : '',
-                needsChunks ? rawAtt.slice(44000, 88000) : '',
-                needsChunks ? rawAtt.slice(88000, 132000) : '',
-                needsChunks ? rawAtt.slice(132000, 176000) : '',
-                needsChunks ? rawAtt.slice(176000, 220000) : '',
-              ];
-            }),
+            ...this.receipts.map(rec => this.formatReceiptSheetRow(rec, true)),
           ],
         },
         {
           range: 'Fee_FollowUps!A1',
           values: [
             ['FollowUp ID', 'Call Date', 'Admission No', 'Member Name', 'Contact Person', 'Phone', 'Overdue Amount (INR)', 'Promised Date', 'Outcome', 'Notes / Response', 'Recorded By', '_JSON'],
-            ...this.followUps.map(f => [
-              f.id,
-              f.date || f.callDate || '',
-              f.admissionNo,
-              f.studentName || f.memberName || '',
-              f.contactPerson || f.personTalkedTo || '',
-              f.phone || '',
-              f.overdueAmount ?? 0,
-              f.promiseDate || f.promisedDate || '',
-              f.outcome || f.status || '',
-              f.notes || f.responseReceived || '',
-              f.officerName || f.recordedBy || '',
-              stripLargeBase64ForSheetCell(f),
-            ]),
+            ...this.followUps.map(f => this.formatFollowUpSheetRow(f)),
           ],
         },
         {
@@ -3804,31 +4199,7 @@ export class SheetsDatabaseManager {
               'Guardian Name', 'Overdue Amount (INR)', 'Deadline Date', 'Warning Level',
               'Issued By', '_JSON', '_ATT_1', '_ATT_2', '_ATT_3', '_ATT_4', '_ATT_5'
             ],
-            ...this.warningLetters.map(wl => {
-              const rawAtt =
-                typeof wl.acknowledgementSlip === 'string' && wl.acknowledgementSlip.startsWith('data:')
-                  ? wl.acknowledgementSlip
-                  : '';
-              const needsChunks = rawAtt.length > 20000 && rawAtt.length <= 220000;
-              return [
-                wl.id,
-                wl.letterNo,
-                wl.issueDate || wl.date,
-                wl.admissionNo,
-                wl.studentName,
-                wl.parentName || wl.fatherName || '',
-                wl.overdueAmount,
-                wl.deadlineDate,
-                wl.warningLevel,
-                wl.issuedBy,
-                stripLargeBase64ForSheetCell(wl, needsChunks ? ['acknowledgementSlip'] : []),
-                needsChunks ? rawAtt.slice(0, 44000) : '',
-                needsChunks ? rawAtt.slice(44000, 88000) : '',
-                needsChunks ? rawAtt.slice(88000, 132000) : '',
-                needsChunks ? rawAtt.slice(132000, 176000) : '',
-                needsChunks ? rawAtt.slice(176000, 220000) : '',
-              ];
-            }),
+            ...this.warningLetters.map(wl => this.formatWarningLetterSheetRow(wl, true)),
           ],
         },
         {
@@ -3895,7 +4266,11 @@ export class SheetsDatabaseManager {
       const targetPayload =
         onlyTabs && onlyTabs.length > 0
           ? dataPayload.filter(entry => onlyTabs.includes(entry.range.split('!')[0]))
-          : dataPayload;
+          : includeHeavyArchivalTabs
+          ? dataPayload
+          : dataPayload.filter(
+              entry => !SheetsDatabaseManager.HEAVY_ARCHIVAL_TABS.has(entry.range.split('!')[0])
+            );
 
       // 1. Append 3 blank buffer rows to each tab's values so:
       //    a) Single/multi-row deletions are immediately overwritten with empty cells in batchUpdate
@@ -4037,7 +4412,7 @@ export class SheetsDatabaseManager {
 
   public async syncToGoogleSheets(onlyTabs?: string[]): Promise<{ success: boolean; message: string }> {
     const cleanTabs = Array.isArray(onlyTabs) && onlyTabs.length > 0 ? onlyTabs : undefined;
-    return this.enqueueWrite(() => this.internalSyncToGoogleSheets(true, cleanTabs));
+    return this.enqueueWrite(() => this.internalSyncToGoogleSheets(true, cleanTabs, !cleanTabs));
   }
 
   // --- Masters: Config & Branding ---
@@ -13306,7 +13681,7 @@ export class SheetsDatabaseManager {
           ops.push(this.flushToGoogleSheetsRemote(['Chart_Of_Accounts', 'Vehicles_Master']));
           await Promise.all(ops);
           this.markFastWriteRemoteSuccess();
-        } catch {
+        } catch (primaryErr: any) {
           try {
             await this.internalSyncToGoogleSheets(true, [
               'Expenses_Fuel_Ledger',
@@ -13316,8 +13691,12 @@ export class SheetsDatabaseManager {
               'Daily_Log_Book_24H',
               'School_Masters',
             ]);
-          } catch {
-            // Non-fatal: local snapshot saved
+          } catch (fallbackErr: any) {
+            if (process.env.VERCEL) {
+              throw new Error(
+                `Failed to update expense in Google Sheets: ${fallbackErr?.message || primaryErr?.message || 'Remote sync failed'}`
+              );
+            }
           }
         }
       }
@@ -13558,7 +13937,7 @@ export class SheetsDatabaseManager {
           ops.push(this.flushToGoogleSheetsRemote(['Chart_Of_Accounts', 'Vehicles_Master']));
           await Promise.all(ops);
           this.markFastWriteRemoteSuccess();
-        } catch {
+        } catch (primaryErr: any) {
           try {
             await this.internalSyncToGoogleSheets(true, [
               'Expenses_Fuel_Ledger',
@@ -13568,8 +13947,12 @@ export class SheetsDatabaseManager {
               'Daily_Log_Book_24H',
               'School_Masters',
             ]);
-          } catch {
-            // Non-fatal: local snapshot saved
+          } catch (fallbackErr: any) {
+            if (process.env.VERCEL) {
+              throw new Error(
+                `Failed to update expense approval in Google Sheets: ${fallbackErr?.message || primaryErr?.message || 'Remote sync failed'}`
+              );
+            }
           }
         }
       }
@@ -13667,7 +14050,7 @@ export class SheetsDatabaseManager {
           ops.push(this.flushToGoogleSheetsRemote(['Chart_Of_Accounts', 'Vehicles_Master']));
           await Promise.all(ops);
           this.markFastWriteRemoteSuccess();
-        } catch {
+        } catch (primaryErr: any) {
           try {
             await this.internalSyncToGoogleSheets(true, [
               'Expenses_Fuel_Ledger',
@@ -13677,8 +14060,12 @@ export class SheetsDatabaseManager {
               'Daily_Log_Book_24H',
               'School_Masters',
             ]);
-          } catch {
-            // Non-fatal: local snapshot saved
+          } catch (fallbackErr: any) {
+            if (process.env.VERCEL) {
+              throw new Error(
+                `Failed to delete expense in Google Sheets: ${fallbackErr?.message || primaryErr?.message || 'Remote sync failed'}`
+              );
+            }
           }
         }
       }
@@ -14864,21 +15251,34 @@ export class SheetsDatabaseManager {
       if (debitAcc) debitAcc.balance += netPaid;
 
       this.receipts.unshift(receipt);
-      const receiptTabs = [
-        'Fee_Receipts',
-        'Fee_Invoices',
-        'Members_Transport',
-        'Chart_Of_Accounts',
-      ];
-      try {
-        await Promise.race([
-          this.internalSyncToGoogleSheets(true, receiptTabs),
-          new Promise<void>((resolve) => setTimeout(resolve, 9500)),
-        ]);
-      } catch {
-        // Non-fatal: local snapshot is already saved and background flush can retry
+      this.markFastWriteLocalState();
+
+      if (this.isGoogleConfigured && this.sheetsClient && this.sheetId) {
+        try {
+          // Fast 1-row receipt append (~40 KB) + lightweight invoice/member/account sync (~1.2s total)
+          await Promise.all([
+            this.appendRowToSheet('Fee_Receipts', 'T', this.formatReceiptSheetRow(receipt, true)),
+            this.flushToGoogleSheetsRemote(['Fee_Invoices', 'Members_Transport', 'Chart_Of_Accounts']),
+          ]);
+          this.markFastWriteRemoteSuccess();
+        } catch (err: any) {
+          try {
+            await this.internalSyncToGoogleSheets(true, [
+              'Fee_Receipts',
+              'Fee_Invoices',
+              'Members_Transport',
+              'Chart_Of_Accounts',
+            ]);
+          } catch (fallbackErr: any) {
+            if (process.env.VERCEL) {
+              throw new Error(
+                `Google Sheets receipt save failed: ${fallbackErr?.message || err?.message || 'Please retry.'}`
+              );
+            }
+          }
+        }
       }
-      return this.receipts.find(r => r.id === receipt.id) || receipt;
+      return this.toLiteReceipt(this.receipts.find(r => r.id === receipt.id) || receipt);
     });
   }
 
@@ -14893,8 +15293,31 @@ export class SheetsDatabaseManager {
         throw new Error('Valid Payment Proof / Screenshot attachment is required.');
       }
       target.upiScreenshot = upiScreenshot;
-      await this.internalSyncToGoogleSheets(false, ['Fee_Receipts']);
-      return target;
+      this.markFastWriteLocalState();
+
+      if (this.isGoogleConfigured && this.sheetsClient && this.sheetId) {
+        try {
+          await this.upsertRowInSheet(
+            'Fee_Receipts',
+            target.id,
+            'T',
+            this.formatReceiptSheetRow(target, true),
+            target.receiptNo
+          );
+          this.markFastWriteRemoteSuccess();
+        } catch (err: any) {
+          try {
+            await this.internalSyncToGoogleSheets(true, ['Fee_Receipts']);
+          } catch (fallbackErr: any) {
+            if (process.env.VERCEL) {
+              throw new Error(
+                `Failed to save receipt attachment to Google Sheets: ${fallbackErr?.message || err?.message || 'Please retry.'}`
+              );
+            }
+          }
+        }
+      }
+      return this.toLiteReceipt(target);
     });
   }
 
@@ -15060,13 +15483,34 @@ export class SheetsDatabaseManager {
       }
 
       this.purgeOctober2026AppliedFeesAndSyncBalances();
-      await this.internalSyncToGoogleSheets(false, [
-        'School_Masters',
-        'Fee_Receipts',
-        'Fee_Invoices',
-        'Members_Transport',
-        'Chart_Of_Accounts',
-      ]);
+      this.markFastWriteLocalState();
+
+      if (this.isGoogleConfigured && this.sheetsClient && this.sheetId) {
+        try {
+          await Promise.all([
+            this.clearRowsInSheetByIds('Fee_Receipts', 'T', [deleted.id], [deleted.receiptNo]),
+            this.updateSchoolMastersAuditRows(),
+            this.flushToGoogleSheetsRemote(['Fee_Invoices', 'Members_Transport', 'Chart_Of_Accounts']),
+          ]);
+          this.markFastWriteRemoteSuccess();
+        } catch (err: any) {
+          try {
+            await this.internalSyncToGoogleSheets(true, [
+              'School_Masters',
+              'Fee_Receipts',
+              'Fee_Invoices',
+              'Members_Transport',
+              'Chart_Of_Accounts',
+            ]);
+          } catch (fallbackErr: any) {
+            if (process.env.VERCEL) {
+              throw new Error(
+                `Failed to delete receipt in Google Sheets: ${fallbackErr?.message || err?.message || 'Please retry.'}`
+              );
+            }
+          }
+        }
+      }
       return {
         success: true,
         deletedReceiptId: deleted.id,
@@ -15079,42 +15523,138 @@ export class SheetsDatabaseManager {
     });
   }
 
-  public async addFollowUp(data: Partial<FollowUpRecord> & { memberId?: string; personTalkedTo?: string; responseReceived?: string; promisedDate?: string; callDate?: string; loggedBy?: string }): Promise<FollowUpRecord> {
+  public async addFollowUp(
+    data: Partial<FollowUpRecord> & {
+      memberId?: string;
+      memberName?: string;
+      personTalkedTo?: string;
+      contactedPerson?: string;
+      responseReceived?: string;
+      remarks?: string;
+      promisedDate?: string;
+      promisedPayDate?: string;
+      nextFollowUpDate?: string;
+      callOutcome?: string;
+      callDate?: string;
+      loggedBy?: string;
+      recordedBy?: string;
+    }
+  ): Promise<FollowUpRecord> {
     return this.enqueueWrite(async () => {
-      const targetStudentId = data.studentId || data.memberId;
-      const student = this.students.find(s => s.id === targetStudentId);
-      if (!student && !data.studentName) {
+      const targetStudentId = String(data.studentId || data.memberId || '').trim();
+      const student =
+        (targetStudentId ? this.students.find(s => s.id === targetStudentId) : undefined) ||
+        (data.admissionNo
+          ? this.students.find(
+              s =>
+                String(s.admissionNo || '').trim().toLowerCase() ===
+                String(data.admissionNo || '').trim().toLowerCase()
+            )
+          : undefined);
+
+      const resolvedStudentName = String(
+        student?.name || data.studentName || data.memberName || ''
+      ).trim();
+      if (!student && !resolvedStudentName && !targetStudentId) {
         throw new Error('Member selection is mandatory to log a fee follow-up.');
       }
-      const contactPerson = (data.contactPerson || data.personTalkedTo || student?.fatherName || '').trim();
-      if (!contactPerson) {
-        throw new Error('Person Talked To / Contact Person is mandatory.');
-      }
-      const notes = (data.notes || data.responseReceived || '').trim();
+
+      const contactPerson = String(
+        data.contactPerson ||
+          data.contactedPerson ||
+          data.personTalkedTo ||
+          student?.fatherName ||
+          'Parent'
+      ).trim();
+      const notes = String(
+        data.notes || data.remarks || data.responseReceived || ''
+      ).trim();
       if (!notes) {
-        throw new Error('Call Remarks / Response Received is mandatory.');
+        throw new Error('Parent Response / Conversation Remarks is mandatory.');
       }
-      const promiseDate = data.promiseDate || data.promisedDate;
-      if (!promiseDate) {
-        throw new Error('Next Promise to Pay Date is mandatory.');
+
+      const promiseDate = String(
+        data.promiseDate || data.promisedPayDate || data.promisedDate || ''
+      ).trim();
+      const nextFollowUpDate = String(data.nextFollowUpDate || '').trim() || undefined;
+      const callDate = String(
+        data.date || data.callDate || getIstDateTimeParts().dateStr
+      ).trim();
+      const outcome = (data.outcome || data.callOutcome || 'Promise to Pay') as FollowUpRecord['outcome'];
+      const officerName = String(
+        data.officerName || data.recordedBy || data.loggedBy || 'Transport Staff'
+      ).trim();
+
+      // 60-second duplicate guard against rapid double-taps
+      const nowMs = Date.now();
+      const norm = (v?: string) => String(v || '').trim().toLowerCase().replace(/\s+/g, ' ');
+      const existingDup = this.followUps.find(f => {
+        const tsMatch = String(f.id || '').match(/(\d{13})/);
+        const ts = tsMatch ? Number(tsMatch[1]) : 0;
+        if (!ts || Math.abs(nowMs - ts) > 60000) return false;
+        return (
+          (f.studentId === (student?.id || targetStudentId) ||
+            (data.admissionNo && norm(f.admissionNo) === norm(data.admissionNo))) &&
+          String(f.date || f.callDate || '').slice(0, 10) === callDate.slice(0, 10) &&
+          norm(f.notes || f.remarks || f.responseReceived) === norm(notes) &&
+          norm(f.promiseDate || f.promisedPayDate || f.promisedDate) === norm(promiseDate)
+        );
+      });
+      if (existingDup) {
+        return existingDup;
       }
 
       const rec: FollowUpRecord = {
         id: `fol-${Date.now()}`,
-        date: data.date || data.callDate || new Date().toISOString().split('T')[0],
+        date: callDate,
+        callDate,
         studentId: student?.id || targetStudentId || '',
+        memberId: student?.id || targetStudentId || '',
         admissionNo: student?.admissionNo || data.admissionNo || '',
-        studentName: student?.name || data.studentName || '',
+        studentName: resolvedStudentName,
+        memberName: resolvedStudentName,
+        campus: data.campus || student?.campus,
         contactPerson,
+        contactedPerson: contactPerson,
+        personTalkedTo: contactPerson,
         phone: data.phone || student?.mobile || '',
         overdueAmount: Number(data.overdueAmount ?? student?.balanceDue ?? 0),
         promiseDate,
-        outcome: data.outcome || 'Promise to Pay',
+        promisedPayDate: promiseDate || undefined,
+        promisedDate: promiseDate || undefined,
+        nextFollowUpDate,
+        outcome,
+        callOutcome: outcome as any,
         notes,
-        officerName: data.officerName || data.loggedBy || 'Transport Staff',
+        remarks: notes,
+        responseReceived: notes,
+        officerName,
+        recordedBy: officerName,
+        status: data.status || 'Pending',
       };
+
       this.followUps.unshift(rec);
-      await this.internalSyncToGoogleSheets();
+      this.markFastWriteLocalState();
+      this.lastFollowUpsHydratedAt = Date.now();
+
+      if (this.isGoogleConfigured && this.sheetsClient && this.sheetId) {
+        try {
+          // Fast single-row append (~250 bytes, ~0.8s) instead of rewriting all 29 tabs (37 MB)
+          await this.appendRowToSheet('Fee_FollowUps', 'L', this.formatFollowUpSheetRow(rec));
+          this.markFastWriteRemoteSuccess();
+          this.lastFollowUpsHydratedAt = Date.now();
+        } catch (err: any) {
+          try {
+            await this.internalSyncToGoogleSheets(true, ['Fee_FollowUps']);
+          } catch (fallbackErr: any) {
+            if (process.env.VERCEL) {
+              throw new Error(
+                `Failed to save follow-up to Google Sheets: ${fallbackErr?.message || err?.message || 'Please retry.'}`
+              );
+            }
+          }
+        }
+      }
       return rec;
     });
   }
@@ -15123,7 +15663,29 @@ export class SheetsDatabaseManager {
     return this.enqueueWrite(async () => {
       if (id) this.explicitlyDeletedIds.add(String(id).trim());
       this.followUps = this.followUps.filter(f => f.id !== id);
-      await this.internalSyncToGoogleSheets();
+      this.markFastWriteLocalState();
+      this.lastFollowUpsHydratedAt = Date.now();
+
+      if (this.isGoogleConfigured && this.sheetsClient && this.sheetId) {
+        try {
+          await Promise.all([
+            this.clearRowsInSheetByIds('Fee_FollowUps', 'L', [id]),
+            this.updateSchoolMastersAuditRows(),
+          ]);
+          this.markFastWriteRemoteSuccess();
+          this.lastFollowUpsHydratedAt = Date.now();
+        } catch (primaryErr: any) {
+          try {
+            await this.internalSyncToGoogleSheets(true, ['Fee_FollowUps', 'School_Masters']);
+          } catch (fallbackErr: any) {
+            if (process.env.VERCEL) {
+              throw new Error(
+                `Failed to delete follow-up in Google Sheets: ${fallbackErr?.message || primaryErr?.message || 'Remote sync failed'}`
+              );
+            }
+          }
+        }
+      }
       return { success: true };
     });
   }
@@ -15253,10 +15815,23 @@ export class SheetsDatabaseManager {
       const nextSeq = this.getNextWarningLetterSeq(year);
       const wl = this.buildWarningLetterObject(data, nextSeq, 0);
       this.warningLetters.unshift(wl);
-      await this.internalSyncToGoogleSheets(
-        false,
-        purgedMasters ? ['Warning_Letters', 'School_Masters'] : ['Warning_Letters']
-      );
+      this.markFastWriteLocalState();
+
+      if (this.isGoogleConfigured && this.sheetsClient && this.sheetId) {
+        try {
+          const ops: Promise<any>[] = [
+            this.appendRowToSheet('Warning_Letters', 'P', this.formatWarningLetterSheetRow(wl, true)),
+          ];
+          if (purgedMasters) ops.push(this.updateSchoolMastersAuditRows());
+          await Promise.all(ops);
+          this.markFastWriteRemoteSuccess();
+        } catch {
+          await this.internalSyncToGoogleSheets(
+            true,
+            purgedMasters ? ['Warning_Letters', 'School_Masters'] : ['Warning_Letters']
+          );
+        }
+      }
       return wl;
     });
   }
@@ -15274,10 +15849,27 @@ export class SheetsDatabaseManager {
       }
       // Prepend in reverse order so the latest sequential letter sits at the top of history
       this.warningLetters = [...created.slice().reverse(), ...this.warningLetters];
-      await this.internalSyncToGoogleSheets(
-        false,
-        purgedMasters ? ['Warning_Letters', 'School_Masters'] : ['Warning_Letters']
-      );
+      this.markFastWriteLocalState();
+
+      if (this.isGoogleConfigured && this.sheetsClient && this.sheetId) {
+        try {
+          const ops: Promise<any>[] = [
+            this.appendMultipleRowsToSheet(
+              'Warning_Letters',
+              'P',
+              created.map(wl => this.formatWarningLetterSheetRow(wl, true))
+            ),
+          ];
+          if (purgedMasters) ops.push(this.updateSchoolMastersAuditRows());
+          await Promise.all(ops);
+          this.markFastWriteRemoteSuccess();
+        } catch {
+          await this.internalSyncToGoogleSheets(
+            true,
+            purgedMasters ? ['Warning_Letters', 'School_Masters'] : ['Warning_Letters']
+          );
+        }
+      }
       return created;
     });
   }
@@ -15287,7 +15879,19 @@ export class SheetsDatabaseManager {
       this.purgeLegacyDeletedLetterNos();
       if (id) this.explicitlyDeletedIds.add(String(id).trim());
       this.warningLetters = this.warningLetters.filter(w => w.id !== id);
-      await this.internalSyncToGoogleSheets(false, ['Warning_Letters', 'School_Masters']);
+      this.markFastWriteLocalState();
+
+      if (this.isGoogleConfigured && this.sheetsClient && this.sheetId) {
+        try {
+          await Promise.all([
+            this.clearRowsInSheetByIds('Warning_Letters', 'P', [id]),
+            this.updateSchoolMastersAuditRows(),
+          ]);
+          this.markFastWriteRemoteSuccess();
+        } catch {
+          await this.internalSyncToGoogleSheets(true, ['Warning_Letters', 'School_Masters']);
+        }
+      }
       return { success: true };
     });
   }
@@ -15300,7 +15904,7 @@ export class SheetsDatabaseManager {
         if (wl?.id) this.explicitlyDeletedIds.add(String(wl.id).trim());
       }
       this.warningLetters = [];
-      await this.internalSyncToGoogleSheets(false, ['Warning_Letters', 'School_Masters']);
+      await this.internalSyncToGoogleSheets(true, ['Warning_Letters', 'School_Masters']);
       return { success: true, removedCount };
     });
   }
@@ -15330,7 +15934,22 @@ export class SheetsDatabaseManager {
       if (payload.acknowledgementRemarks !== undefined) {
         target.acknowledgementRemarks = payload.acknowledgementRemarks;
       }
-      await this.internalSyncToGoogleSheets(false, ['Warning_Letters']);
+      this.markFastWriteLocalState();
+
+      if (this.isGoogleConfigured && this.sheetsClient && this.sheetId) {
+        try {
+          await this.upsertRowInSheet(
+            'Warning_Letters',
+            target.id,
+            'P',
+            this.formatWarningLetterSheetRow(target, true),
+            target.letterNo
+          );
+          this.markFastWriteRemoteSuccess();
+        } catch {
+          await this.internalSyncToGoogleSheets(true, ['Warning_Letters']);
+        }
+      }
       return target;
     });
   }
@@ -15448,7 +16067,22 @@ export class SheetsDatabaseManager {
           a.driverStatus !== a.assistantStatus
       ).length;
 
-      await this.internalSyncToGoogleSheets(false, ['Trip_Attendance', 'Daily_Trips']);
+      this.markFastWriteLocalState();
+      if (this.isGoogleConfigured && this.sheetsClient && this.sheetId) {
+        try {
+          await Promise.all([
+            this.upsertRowInSheet('Daily_Trips', trip.id, 'S', this.formatTripSheetRow(trip)),
+            this.upsertMultipleRowsInSheet(
+              'Trip_Attendance',
+              'K',
+              existingAtt.map(a => ({ id: a.id, values: this.formatAttendanceSheetRow(a) }))
+            ),
+          ]);
+          this.markFastWriteRemoteSuccess();
+        } catch {
+          await this.internalSyncToGoogleSheets(true, ['Trip_Attendance', 'Daily_Trips']);
+        }
+      }
       return { trip, attendance: existingAtt };
     }, { skipStaleFullHydrate: true });
   }
@@ -15774,7 +16408,24 @@ export class SheetsDatabaseManager {
         reason,
         role
       );
-      await this.internalSyncToGoogleSheets(false, ['Trip_Attendance', 'Daily_Trips']);
+      this.markFastWriteLocalState();
+      if (this.isGoogleConfigured && this.sheetsClient && this.sheetId) {
+        const affectedTrip = this.trips.find(t => t.id === rec.tripId);
+        try {
+          const ops: Promise<any>[] = [
+            this.upsertRowInSheet('Trip_Attendance', rec.id, 'K', this.formatAttendanceSheetRow(rec)),
+          ];
+          if (affectedTrip) {
+            ops.push(
+              this.upsertRowInSheet('Daily_Trips', affectedTrip.id, 'S', this.formatTripSheetRow(affectedTrip))
+            );
+          }
+          await Promise.all(ops);
+          this.markFastWriteRemoteSuccess();
+        } catch {
+          await this.internalSyncToGoogleSheets(true, ['Trip_Attendance', 'Daily_Trips']);
+        }
+      }
       return rec;
     }, { skipStaleFullHydrate: true });
   }
@@ -15932,9 +16583,38 @@ export class SheetsDatabaseManager {
       }
 
       const affectedTrips = this.trips.filter(t => touchedTripIds.has(t.id));
-      await this.internalSyncToGoogleSheets(false, ['Trip_Attendance', 'Daily_Trips']);
+      const updatedRecords = Array.from(updatedRecordsMap.values());
+      this.markFastWriteLocalState();
+
+      if (this.isGoogleConfigured && this.sheetsClient && this.sheetId) {
+        try {
+          const ops: Promise<any>[] = [];
+          if (updatedRecords.length > 0) {
+            ops.push(
+              this.upsertMultipleRowsInSheet(
+                'Trip_Attendance',
+                'K',
+                updatedRecords.map(r => ({ id: r.id, values: this.formatAttendanceSheetRow(r) }))
+              )
+            );
+          }
+          if (affectedTrips.length > 0) {
+            ops.push(
+              this.upsertMultipleRowsInSheet(
+                'Daily_Trips',
+                'S',
+                affectedTrips.map(t => ({ id: t.id, values: this.formatTripSheetRow(t) }))
+              )
+            );
+          }
+          await Promise.all(ops);
+          this.markFastWriteRemoteSuccess();
+        } catch {
+          await this.internalSyncToGoogleSheets(true, ['Trip_Attendance', 'Daily_Trips']);
+        }
+      }
       return {
-        records: Array.from(updatedRecordsMap.values()),
+        records: updatedRecords,
         trips: affectedTrips,
       };
     }, { skipStaleFullHydrate: true });
@@ -15961,7 +16641,15 @@ export class SheetsDatabaseManager {
         statusOverride,
         timingPayload
       );
-      await this.internalSyncToGoogleSheets(false, ['Daily_Trips']);
+      this.markFastWriteLocalState();
+      if (this.isGoogleConfigured && this.sheetsClient && this.sheetId) {
+        try {
+          await this.upsertRowInSheet('Daily_Trips', trip.id, 'S', this.formatTripSheetRow(trip));
+          this.markFastWriteRemoteSuccess();
+        } catch {
+          await this.internalSyncToGoogleSheets(true, ['Daily_Trips']);
+        }
+      }
       return trip;
     }, { skipStaleFullHydrate: true });
   }
@@ -15972,7 +16660,15 @@ export class SheetsDatabaseManager {
       if (!trip) throw new Error('Trip not found');
       trip.status = 'Cancelled';
       trip.notes = `Cancelled by ${cancelledBy}: ${reason}`;
-      await this.internalSyncToGoogleSheets(false, ['Daily_Trips']);
+      this.markFastWriteLocalState();
+      if (this.isGoogleConfigured && this.sheetsClient && this.sheetId) {
+        try {
+          await this.upsertRowInSheet('Daily_Trips', trip.id, 'S', this.formatTripSheetRow(trip));
+          this.markFastWriteRemoteSuccess();
+        } catch {
+          await this.internalSyncToGoogleSheets(true, ['Daily_Trips']);
+        }
+      }
       return trip;
     }, { skipStaleFullHydrate: true });
   }

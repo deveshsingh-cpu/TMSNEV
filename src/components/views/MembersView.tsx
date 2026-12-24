@@ -1460,23 +1460,35 @@ export const MembersView: React.FC<MembersViewProps> = ({
 
   const handleProfileFollowUpSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!activeProfileMember || !onAddFeeFollowUp) return;
-    if (!fuResponse.trim() || !fuPromisedDate) return;
+    if (!activeProfileMember || !onAddFeeFollowUp || submitting) return;
+    if (!fuResponse.trim()) return;
     setSubmitting(true);
+    setFormError('');
     try {
       await onAddFeeFollowUp({
+        studentId: activeProfileMember.id,
         memberId: activeProfileMember.id,
+        studentName: activeProfileMember.name,
         memberName: activeProfileMember.name,
         admissionNo: activeProfileMember.admissionNo,
+        phone: activeProfileMember.mobile || '',
+        overdueAmount: activeProfileMember.balanceDue,
+        date: fuDate || todayStr,
         callDate: fuDate || todayStr,
-        personTalkedTo: fuPersonTalked.trim() || 'Guardian',
+        contactPerson: fuPersonTalked.trim() || activeProfileMember.fatherName || 'Guardian',
+        personTalkedTo: fuPersonTalked.trim() || activeProfileMember.fatherName || 'Guardian',
+        notes: fuResponse.trim(),
         responseReceived: fuResponse.trim(),
-        promisedDate: fuPromisedDate,
+        promiseDate: fuPromisedDate || undefined,
+        promisedDate: fuPromisedDate || undefined,
+        officerName: isAdmin ? 'Transport Admin' : 'Transport Coordinator',
         recordedBy: isAdmin ? 'Transport Admin' : 'Transport Coordinator',
         status: 'Pending',
       });
       setFuResponse('');
       setFuPromisedDate('');
+    } catch (err: any) {
+      setFormError(err?.message || 'Failed to save fee follow-up remark.');
     } finally {
       setSubmitting(false);
     }

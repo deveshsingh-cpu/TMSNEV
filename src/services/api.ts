@@ -211,7 +211,10 @@ async function fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Resp
       urlStr.includes('/api/expenses') ||
       urlStr.includes('/api/incomes') ||
       urlStr.includes('/api/odometer') ||
-      urlStr.includes('/api/vouchers');
+      urlStr.includes('/api/vouchers') ||
+      urlStr.includes('/api/follow-ups') ||
+      urlStr.includes('/api/receipts') ||
+      urlStr.includes('/api/warning-letters');
     if (!skipHeavyBootstrapEnvelope) {
       headers.set('X-ERP-Include-Bootstrap', '1');
     }
@@ -1263,11 +1266,7 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(data),
     });
-    if (!res.ok) {
-      const err = await res.json();
-      throw new Error(err.error || 'Failed to save receipt');
-    }
-    return res.json();
+    return parseApiJson(res, 'Failed to save receipt');
   },
   updateReceiptAttachment: async (id: string, upiScreenshot: string): Promise<FeeReceipt> => {
     const res = await fetch(`/api/receipts/${encodeURIComponent(id)}/attachment`, {
@@ -1275,11 +1274,7 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ upiScreenshot }),
     });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.error || 'Failed to update receipt attachment');
-    }
-    return res.json();
+    return parseApiJson(res, 'Failed to update receipt attachment');
   },
   deleteReceipt: async (id: string, reason?: string, deletedBy?: string) => {
     const res = await fetch(`/api/receipts/${encodeURIComponent(id)}`, {
@@ -1287,15 +1282,14 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ reason, deletedBy }),
     });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.error || 'Failed to delete receipt');
-    }
-    return res.json();
+    return parseApiJson(res, 'Failed to delete receipt');
   },
-  getFollowUps: async (): Promise<FollowUpRecord[]> => {
-    const res = await fetch('/api/follow-ups');
-    return res.json();
+  getFollowUps: async (fresh = false): Promise<FollowUpRecord[]> => {
+    const res = await fetch(
+      `/api/follow-ups${fresh ? `?fresh=1&_t=${Date.now()}` : ''}`,
+      { cache: 'no-store' }
+    );
+    return parseApiJson(res, 'Failed to fetch follow-ups');
   },
   addFollowUp: async (data: Partial<FollowUpRecord>): Promise<FollowUpRecord> => {
     const res = await fetch('/api/follow-ups', {
@@ -1303,19 +1297,15 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(data),
     });
-    if (!res.ok) {
-      const err = await res.json();
-      throw new Error(err.error || 'Failed to save follow-up');
-    }
-    return res.json();
+    return parseApiJson(res, 'Failed to save phone follow-up remark');
   },
   deleteFollowUp: async (id: string) => {
     const res = await fetch(`/api/follow-ups/${id}`, { method: 'DELETE' });
-    return res.json();
+    return parseApiJson(res, 'Failed to delete follow-up');
   },
   getWarningLetters: async (): Promise<WarningLetter[]> => {
     const res = await fetch('/api/warning-letters');
-    return res.json();
+    return parseApiJson(res, 'Failed to fetch warning letters');
   },
   issueWarningLetter: async (data: Partial<WarningLetter>): Promise<WarningLetter> => {
     const res = await fetch('/api/warning-letters', {
@@ -1323,11 +1313,7 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(data),
     });
-    if (!res.ok) {
-      const err = await res.json();
-      throw new Error(err.error || 'Failed to issue warning letter');
-    }
-    return res.json();
+    return parseApiJson(res, 'Failed to issue warning letter');
   },
   issueWarningLettersBulk: async (entries: Partial<WarningLetter>[]): Promise<WarningLetter[]> => {
     const res = await fetch('/api/warning-letters/bulk', {
@@ -1335,11 +1321,7 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ entries }),
     });
-    if (!res.ok) {
-      const err = await res.json();
-      throw new Error(err.error || 'Failed to bulk issue warning letters');
-    }
-    return res.json();
+    return parseApiJson(res, 'Failed to bulk issue warning letters');
   },
   uploadWarningLetterAcknowledgement: async (
     id: string,
@@ -1356,27 +1338,15 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
-    if (!res.ok) {
-      const err = await res.json();
-      throw new Error(err.error || 'Failed to upload acknowledgement slip');
-    }
-    return res.json();
+    return parseApiJson(res, 'Failed to upload acknowledgement slip');
   },
   deleteWarningLetter: async (id: string) => {
     const res = await fetch(`/api/warning-letters/${id}`, { method: 'DELETE' });
-    if (!res.ok) {
-      const err = await res.json();
-      throw new Error(err.error || 'Failed to delete warning letter');
-    }
-    return res.json();
+    return parseApiJson(res, 'Failed to delete warning letter');
   },
   clearAllWarningLetters: async () => {
     const res = await fetch('/api/warning-letters/all', { method: 'DELETE' });
-    if (!res.ok) {
-      const err = await res.json();
-      throw new Error(err.error || 'Failed to clear warning letters');
-    }
-    return res.json();
+    return parseApiJson(res, 'Failed to clear warning letters');
   },
   evaluateSuspensions: async (thresholdAmount: number, triggeredBy: string) => {
     const res = await fetch('/api/recovery/evaluate-suspensions', {

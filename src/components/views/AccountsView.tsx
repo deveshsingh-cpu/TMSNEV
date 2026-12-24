@@ -232,6 +232,7 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
   const [fuNextFollowUpDate, setFuNextFollowUpDate] = useState<string>('');
   const [fuRemarks, setFuRemarks] = useState<string>('');
   const [isSavingFollowUp, setIsSavingFollowUp] = useState<boolean>(false);
+  const [followUpFeedback, setFollowUpFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   // Admin Edit Expense Modal State inside Day Book
   const [editingDayBookExpense, setEditingDayBookExpense] = useState<ExpenseRecord | null>(null);
@@ -2199,22 +2200,39 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
 
   const handleSaveFollowUpSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!followUpModalStudent || !onAddFollowUp || !fuRemarks.trim()) return;
+    if (!followUpModalStudent || !onAddFollowUp || !fuRemarks.trim() || isSavingFollowUp) return;
+    setFollowUpFeedback(null);
     try {
       setIsSavingFollowUp(true);
       await onAddFollowUp({
         studentId: followUpModalStudent.id,
+        studentName: followUpModalStudent.name,
+        admissionNo: followUpModalStudent.admissionNo,
+        phone: followUpModalStudent.parentPhone || followUpModalStudent.mobile || '',
+        overdueAmount: followUpModalStudent.balanceDue,
+        date: isAdmin ? fuCallDate : todayStr,
         callDate: isAdmin ? fuCallDate : todayStr,
+        contactPerson: fuContactedPerson.trim() || 'Parent',
         contactedPerson: fuContactedPerson.trim() || 'Parent',
+        outcome: fuOutcome as any,
         callOutcome: fuOutcome,
+        promiseDate: fuPromisedDate || undefined,
         promisedPayDate: fuPromisedDate || undefined,
         nextFollowUpDate: fuNextFollowUpDate || undefined,
+        notes: fuRemarks.trim(),
         remarks: fuRemarks.trim(),
+        officerName: currentRole,
         recordedBy: currentRole,
       });
       setFuRemarks('');
       setFuPromisedDate('');
       setFuNextFollowUpDate('');
+      setFollowUpFeedback({ type: 'success', text: 'Phone follow-up saved successfully.' });
+    } catch (err: any) {
+      setFollowUpFeedback({
+        type: 'error',
+        text: err?.message || 'Failed to save phone follow-up. Please try again.',
+      });
     } finally {
       setIsSavingFollowUp(false);
     }
@@ -5957,11 +5975,22 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
                           </div>
                         </div>
 
+                        {followUpFeedback && (
+                          <div
+                            className={`p-2.5 rounded-lg text-xs font-semibold ${
+                              followUpFeedback.type === 'success'
+                                ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                                : 'bg-rose-50 text-rose-800 border border-rose-200'
+                            }`}
+                          >
+                            {followUpFeedback.text}
+                          </div>
+                        )}
                         <div className="flex justify-end">
                           <button
                             type="submit"
                             disabled={isSavingFollowUp}
-                            className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs cursor-pointer"
+                            className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white font-bold text-xs cursor-pointer"
                           >
                             {isSavingFollowUp ? 'Saving...' : 'Save Phone Follow-up'}
                           </button>
