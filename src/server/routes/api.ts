@@ -225,7 +225,7 @@ apiRouter.get('/bootstrap', async (req: Request, res: Response) => {
     }
     const isLite = req.query.lite === '1';
     res.json(
-      sheetsDb.getBootstrapSnapshot(isLite ? { recentAttendanceDays: 3 } : undefined)
+      sheetsDb.getBootstrapSnapshot(isLite ? { recentAttendanceDays: 5 } : undefined)
     );
   } catch (err: any) {
     res.status(500).json({ error: err.message });

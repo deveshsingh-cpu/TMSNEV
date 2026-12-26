@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useRef } from 'react';
+import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import { Sidebar, NavItemKey } from './components/Sidebar.js';
 import { DashboardView } from './components/views/DashboardView.js';
 import { MastersView } from './components/views/MastersView.js';
@@ -254,9 +254,18 @@ export function App() {
     reason: string;
   } | null>(null);
   const [isStartupBatchSaving, setIsStartupBatchSaving] = useState<boolean>(false);
+  const [hasLiveAttendanceSettled, setHasLiveAttendanceSettled] = useState<boolean>(false);
 
-  // Core Masters & State (Hydrated immediately from localStorage cache if available)
-  const initialBoot = getCachedBootstrap();
+  // Core Masters & State (Hydrated once from localStorage cache if available)
+  const initialBoot = useMemo(() => getCachedBootstrap(), []);
+  const hasLoadedDataRef = useRef<boolean>(
+    Boolean(
+      (initialBoot?.students && initialBoot.students.length > 0) ||
+        (initialBoot?.expenses && initialBoot.expenses.length > 0)
+    )
+  );
+  const didInitStartupRef = useRef<boolean>(false);
+  const appMountedAtRef = useRef<number>(Date.now());
   const [config, setConfig] = useState<SchoolConfig>(
     initialBoot?.masters?.config || {
       schoolName: 'Narendra Edu Valley',
@@ -460,6 +469,12 @@ export function App() {
       setAbsenteeCalls(boot?.absenteeCalls || []);
       setComplaints(boot?.complaints || []);
 
+      const nextStudents = boot?.students || [];
+      const nextExpenses = boot?.expenses || [];
+      if (nextStudents.length > 0 || nextExpenses.length > 0) {
+        hasLoadedDataRef.current = true;
+      }
+
       if (boot?.attendanceIsPartial && Array.isArray(boot?.attendance)) {
         setAttendanceRecords((prev) => {
           if (!prev || prev.length === 0) return boot.attendance;
@@ -481,6 +496,9 @@ export function App() {
       } else {
         lastLiveSyncAtRef.current = Date.now();
         setIsShowingOfflineCache(false);
+        if (!boot?.attendanceIsPartial) {
+          setHasLiveAttendanceSettled(true);
+        }
       }
     },
     []
@@ -492,7 +510,10 @@ export function App() {
   }, [applyBootstrapPayload]);
 
   const scheduleAttendanceBackfill = useCallback(() => {
-    if (attendanceBackfilledRef.current) return;
+    if (attendanceBackfilledRef.current) {
+      setHasLiveAttendanceSettled(true);
+      return;
+    }
     attendanceBackfilledRef.current = true;
     setTimeout(() => {
       api
@@ -507,8 +528,11 @@ export function App() {
         })
         .catch(() => {
           attendanceBackfilledRef.current = false;
+        })
+        .finally(() => {
+          setHasLiveAttendanceSettled(true);
         });
-    }, 1500);
+    }, 250);
   }, []);
 
   const loadAllData = useCallback(
@@ -528,13 +552,15 @@ export function App() {
           const boot = await api.getBootstrap(true, true);
           if (boot?.__fromCache) {
             setIsShowingOfflineCache(true);
-            if (students.length === 0 && expenses.length === 0) {
+            if (!hasLoadedDataRef.current) {
               applyBootstrapPayload(boot);
             }
           } else {
             applyBootstrapPayload(boot);
             if (boot?.attendanceIsPartial) {
               scheduleAttendanceBackfill();
+            } else {
+              setHasLiveAttendanceSettled(true);
             }
           }
         } catch (err: any) {
@@ -552,52 +578,66 @@ export function App() {
         if (forceSync) setIsRefreshingData(false);
       }
     },
-    [applyBootstrapPayload, scheduleAttendanceBackfill, students.length, expenses.length]
+    [applyBootstrapPayload, scheduleAttendanceBackfill]
   );
 
-  const refreshExpensesQuick = useCallback(async () => {
-    setIsRefreshingExpenses(true);
-    setIsRefreshingData(true);
-    try {
-      const live = await api.getFinanceLive();
-      if (live && Array.isArray(live.expenses)) {
-        setExpenses(live.expenses);
-        if (Array.isArray(live.expenseHeads)) setExpenseHeads(live.expenseHeads);
-        if (Array.isArray(live.incomeHeads)) setIncomeHeads(live.incomeHeads);
-        if (Array.isArray(live.incomes)) setOtherIncomes(live.incomes);
-        if (Array.isArray(live.receipts)) setReceipts(live.receipts);
-        if (Array.isArray(live.vouchers)) setVouchers(live.vouchers);
-        if (Array.isArray(live.accounts)) setAccounts(live.accounts);
-        if (Array.isArray(live.odometerLogs)) setOdometerLogs(live.odometerLogs);
-        if (Array.isArray(live.vehicles)) setVehicles(live.vehicles);
-        patchCachedBootstrap((b) => {
-          b.expenses = live.expenses;
-          if (Array.isArray(live.expenseHeads)) b.expenseHeads = live.expenseHeads;
-          if (Array.isArray(live.incomeHeads)) b.incomeHeads = live.incomeHeads;
-          if (Array.isArray(live.incomes)) b.incomes = live.incomes;
-          if (Array.isArray(live.receipts)) b.receipts = live.receipts;
-          if (Array.isArray(live.vouchers)) b.vouchers = live.vouchers;
-          if (Array.isArray(live.accounts)) b.accounts = live.accounts;
-          if (Array.isArray(live.odometerLogs)) b.odometerLogs = live.odometerLogs;
-          if (Array.isArray(live.vehicles) && b.masters) b.masters.vehicles = live.vehicles;
-        });
-        lastLiveSyncAtRef.current = Date.now();
-        setIsShowingOfflineCache(false);
-      } else {
+  const refreshExpensesQuick = useCallback(
+    async (preserveExpense?: ExpenseRecord | null) => {
+      setIsRefreshingExpenses(true);
+      setIsRefreshingData(true);
+      try {
+        const live = await api.getFinanceLive();
+        if (live && Array.isArray(live.expenses)) {
+          let mergedExpenses: ExpenseRecord[] = live.expenses;
+          if (
+            preserveExpense &&
+            preserveExpense.id &&
+            !mergedExpenses.some((e) => e.id === preserveExpense.id)
+          ) {
+            mergedExpenses = [preserveExpense, ...mergedExpenses];
+          }
+          setExpenses(mergedExpenses);
+          if (mergedExpenses.length > 0) {
+            hasLoadedDataRef.current = true;
+          }
+          if (Array.isArray(live.expenseHeads)) setExpenseHeads(live.expenseHeads);
+          if (Array.isArray(live.incomeHeads)) setIncomeHeads(live.incomeHeads);
+          if (Array.isArray(live.incomes)) setOtherIncomes(live.incomes);
+          if (Array.isArray(live.receipts)) setReceipts(live.receipts);
+          if (Array.isArray(live.vouchers)) setVouchers(live.vouchers);
+          if (Array.isArray(live.accounts)) setAccounts(live.accounts);
+          if (Array.isArray(live.odometerLogs)) setOdometerLogs(live.odometerLogs);
+          if (Array.isArray(live.vehicles)) setVehicles(live.vehicles);
+          patchCachedBootstrap((b) => {
+            b.expenses = mergedExpenses;
+            if (Array.isArray(live.expenseHeads)) b.expenseHeads = live.expenseHeads;
+            if (Array.isArray(live.incomeHeads)) b.incomeHeads = live.incomeHeads;
+            if (Array.isArray(live.incomes)) b.incomes = live.incomes;
+            if (Array.isArray(live.receipts)) b.receipts = live.receipts;
+            if (Array.isArray(live.vouchers)) b.vouchers = live.vouchers;
+            if (Array.isArray(live.accounts)) b.accounts = live.accounts;
+            if (Array.isArray(live.odometerLogs)) b.odometerLogs = live.odometerLogs;
+            if (Array.isArray(live.vehicles) && b.masters) b.masters.vehicles = live.vehicles;
+          });
+          lastLiveSyncAtRef.current = Date.now();
+          setIsShowingOfflineCache(false);
+        } else {
+          await loadAllData(true);
+        }
+      } catch {
         await loadAllData(true);
+      } finally {
+        setIsRefreshingExpenses(false);
+        setIsRefreshingData(false);
       }
-    } catch {
-      await loadAllData(true);
-    } finally {
-      setIsRefreshingExpenses(false);
-      setIsRefreshingData(false);
-    }
-  }, [loadAllData]);
+    },
+    [loadAllData]
+  );
 
   useEffect(() => {
-    const cached = getCachedBootstrap();
-    if (cached) {
-      applyBootstrapPayload({ ...cached, __startupCache: true });
+    if (didInitStartupRef.current) return;
+    didInitStartupRef.current = true;
+    if (initialBoot) {
       setLoading(false);
     }
     loadAllData();
@@ -606,14 +646,16 @@ export function App() {
       setLoading(false);
     }, 3500);
     return () => clearTimeout(maxLoadingTimer);
-  }, [loadAllData, applyBootstrapPayload]);
+  }, [initialBoot, loadAllData]);
 
   // Auto-refresh live records when returning to the app/tab or periodically while active
   useEffect(() => {
     if (!currentUser) return;
     const syncIfStale = () => {
       if (document.visibilityState !== 'visible') return;
-      if (Date.now() - lastLiveSyncAtRef.current < 2500) return;
+      if (Date.now() - appMountedAtRef.current < 8000) return;
+      if (syncInFlightRef.current) return;
+      if (Date.now() - lastLiveSyncAtRef.current < 5000) return;
       if (activeNav === 'expenses' || activeNav === 'accounts' || activeNav === 'vehicles') {
         refreshExpensesQuick().catch(() => {});
       } else {
@@ -628,7 +670,11 @@ export function App() {
     document.addEventListener('visibilitychange', handleVisibility);
     window.addEventListener('focus', syncIfStale);
     const interval = setInterval(() => {
-      if (document.visibilityState === 'visible' && Date.now() - lastLiveSyncAtRef.current >= 20000) {
+      if (
+        document.visibilityState === 'visible' &&
+        !syncInFlightRef.current &&
+        Date.now() - lastLiveSyncAtRef.current >= 25000
+      ) {
         if (activeNav === 'expenses' || activeNav === 'accounts' || activeNav === 'vehicles') {
           refreshExpensesQuick().catch(() => {});
         } else {
@@ -2105,21 +2151,24 @@ export function App() {
   };
   const handleAddExpense = async (data: Omit<ExpenseRecord, 'id' | 'expenseNo'>) => {
     const saved = await api.addExpense(data);
+    lastLiveSyncAtRef.current = Date.now();
     if (saved && saved.id) {
+      hasLoadedDataRef.current = true;
       setExpenses((prev) => [saved, ...prev.filter((e) => e.id !== saved.id)]);
       patchCachedBootstrap((boot) => {
         const prevExp = Array.isArray(boot.expenses) ? [...boot.expenses] : [];
         boot.expenses = [saved, ...prevExp.filter((e: ExpenseRecord) => e.id !== saved.id)];
       });
     }
-    await refreshExpensesQuick();
+    await refreshExpensesQuick(saved);
   };
   const handleUpdateExpense = async (
     id: string,
     data: Partial<ExpenseRecord> & { removeBillPhoto?: boolean }
   ) => {
     const updated = await api.updateExpense(id, data);
-    await refreshExpensesQuick();
+    lastLiveSyncAtRef.current = Date.now();
+    await refreshExpensesQuick(updated);
     return updated;
   };
   const handleUpdateExpenseApproval = async (
@@ -3224,6 +3273,7 @@ export function App() {
 
       {/* App Startup Popup: Partially Marked Routes & Yesterday Unmarked/Mismatched Attendance */}
       {!loading &&
+        hasLiveAttendanceSettled &&
         !isPrincipal &&
         !isStartupAttendancePopupDismissed &&
         (() => {

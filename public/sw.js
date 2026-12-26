@@ -1,4 +1,4 @@
-const CACHE_NAME = 'nev-transport-erp-v6';
+const CACHE_NAME = 'nev-transport-erp-v7';
 const APP_SHELL_ASSETS = [
   '/',
   '/index.html',
